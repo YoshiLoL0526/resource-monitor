@@ -1,8 +1,9 @@
-//! Dibujo del widget: panel vertical translúcido con las métricas elegidas.
+//! Dibujo del widget: panel translúcido con las métricas elegidas, una debajo
+//! de otra o, como barra horizontal, en columnas.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Id, Mesh, Pos2, Rect, RichText, Sense, Shape,
-    Stroke, StrokeKind, Ui, pos2, vec2,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::config::{Config, Metric, State};
@@ -16,6 +17,8 @@ const COMPACT_WIDTH: f32 = 184.0;
 /// Alto provisional: se ajusta al contenido con la primera lectura.
 const INITIAL_HEIGHT: f32 = 520.0;
 const RADIUS: u8 = 12;
+/// Separación entre las columnas de la barra.
+const COLUMN_GAP: f32 = 22.0;
 
 /// Escala mínima de las gráficas de velocidad, para que el ruido no las llene.
 const MIN_RATE_SCALE: f32 = 100.0 * 1024.0;
@@ -28,10 +31,89 @@ pub fn width(compact: bool, scale: f32) -> f32 {
 /// Tamaño con el que se abre la ventana: el de la última vez.
 pub fn initial_size(state: &State, scale: f32) -> [f32; 2] {
     let height = state.height.unwrap_or(INITIAL_HEIGHT * scale);
-    [width(state.compact, scale), height.clamp(20.0, 2000.0)]
+    let width = state.width.unwrap_or(width(state.compact, scale));
+    [width.clamp(20.0, 8000.0), height.clamp(20.0, 2000.0)]
 }
 
-/// Dibuja el panel y devuelve el alto que necesita.
+fn margin(compact: bool) -> f32 {
+    if compact { 10.0 } else { 14.0 }
+}
+
+/// Columna de la barra horizontal.
+#[derive(Clone, Copy)]
+enum Column {
+    Metric(Metric),
+    /// Las unidades van aparte de la actividad del disco, para que la barra
+    /// no crezca hacia abajo.
+    Drives,
+}
+
+/// Columnas con datos y su ancho antes de aplicar la escala.
+fn columns(config: &Config, m: &Metrics, compact: bool) -> Vec<(Column, f32)> {
+    let mut list = Vec::new();
+    for metric in &config.metrics {
+        let (available, small, normal) = match metric {
+            Metric::Cpu => (m.cpu.is_some(), 160.0, 170.0),
+            Metric::Ram => (m.ram.is_some(), 130.0, 130.0),
+            Metric::Gpu => (m.gpu.is_some(), 160.0, 205.0),
+            Metric::Network => (m.network.is_some(), 164.0, 205.0),
+            Metric::Disk => (m.disk.is_some(), 164.0, 190.0),
+        };
+        if available {
+            let width = if compact { small } else { normal };
+            list.push((Column::Metric(*metric), width));
+        }
+        let drives = m.disk.as_ref().is_some_and(|d| !d.drives.is_empty());
+        if *metric == Metric::Disk && drives && !compact {
+            list.push((Column::Drives, 175.0));
+        }
+    }
+    list
+}
+
+/// Ancho de la barra horizontal antes de aplicar la escala.
+pub fn bar_width(config: &Config, m: &Metrics, compact: bool) -> f32 {
+    let columns = columns(config, m, compact);
+    let gaps = columns.len().saturating_sub(1) as f32 * COLUMN_GAP;
+    let content = columns.iter().map(|(_, width)| width).sum::<f32>() + gaps;
+    content.max(WIDTH) + 2.0 * margin(compact)
+}
+
+/// Dibuja las columnas de la barra. Falso si no hay ninguna.
+fn bar_columns(ui: &mut Ui, look: &Look, config: &Config, m: &Metrics, compact: bool) -> bool {
+    let start = ui.cursor().min;
+    let (mut x, mut bottom) = (start.x, start.y);
+    let columns = columns(config, m, compact);
+    for (column, width) in &columns {
+        let size = vec2(width * look.scale, ui.available_height());
+        let rect = Rect::from_min_size(pos2(x, start.y), size);
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(x as i32));
+        let ui = &mut child;
+        match column {
+            Column::Metric(metric) if compact => {
+                compact_row(ui, look, *metric, m, false);
+            }
+            Column::Metric(Metric::Disk) => {
+                if let Some(disk) = &m.disk {
+                    disk_section(ui, look, disk);
+                }
+            }
+            Column::Metric(metric) => section(ui, look, *metric, m, &mut true),
+            Column::Drives => {
+                header(ui, look, "Espacio", None, None);
+                for drive in m.disk.iter().flat_map(|d| &d.drives) {
+                    drive_row(ui, look, drive);
+                }
+            }
+        }
+        bottom = bottom.max(child.min_rect().bottom());
+        x += size.x + COLUMN_GAP * look.scale;
+    }
+    ui.allocate_space(vec2(0.0, bottom - start.y));
+    !columns.is_empty()
+}
+
+/// Dibuja el panel y devuelve el tamaño que necesita.
 pub fn show(
     ui: &mut Ui,
     look: &Look,
@@ -39,8 +121,9 @@ pub fn show(
     metrics: &Metrics,
     warnings: &[&str],
     compact: bool,
-) -> f32 {
-    let margin = (if compact { 10.0 } else { 14.0 } * look.scale).round() as i8;
+    horizontal: bool,
+) -> Vec2 {
+    let margin = (margin(compact) * look.scale).round() as i8;
     let content = egui::Frame::new().inner_margin(margin).show(ui, |ui| {
         // Un texto seleccionable robaría el arrastre de la ventana.
         ui.style_mut().interaction.selectable_labels = false;
@@ -54,11 +137,19 @@ pub fn show(
             }
         }
         let mut first = true;
-        for metric in &config.metrics {
-            if compact {
-                first &= !compact_row(ui, look, *metric, metrics);
-            } else {
-                section(ui, look, *metric, metrics, &mut first);
+        if horizontal {
+            first = !bar_columns(ui, look, config, metrics, compact);
+        } else {
+            // Todas las barras miden lo mismo: dejan sitio a la temperatura si
+            // hay alguna.
+            let reserve = metrics.cpu.as_ref().and_then(|c| c.temperature).is_some()
+                || metrics.gpu.as_ref().and_then(|g| g.temperature).is_some();
+            for metric in &config.metrics {
+                if compact {
+                    first &= !compact_row(ui, look, *metric, metrics, reserve);
+                } else {
+                    section(ui, look, *metric, metrics, &mut first);
+                }
             }
         }
         if first {
@@ -70,7 +161,12 @@ pub fn show(
             ui.label(small(text, look.dim));
         }
     });
-    content.response.rect.height().ceil()
+    let width = if horizontal {
+        (bar_width(config, metrics, compact) * look.scale).round()
+    } else {
+        width(compact, look.scale)
+    };
+    vec2(width, content.response.rect.height().ceil())
 }
 
 /// Fondo del panel. Las esquinas que tocan un borde de la pantalla son rectas,
@@ -153,13 +249,12 @@ fn corner_radius(dock: Dock) -> CornerRadius {
     }
 }
 
-/// Una métrica en una sola línea. Falso si su fuente no está disponible.
-fn compact_row(ui: &mut Ui, look: &Look, metric: Metric, m: &Metrics) -> bool {
-    // Todas las barras miden lo mismo: dejan sitio a la temperatura si hay alguna.
-    let temperatures = m.cpu.as_ref().and_then(|c| c.temperature).is_some()
-        || m.gpu.as_ref().and_then(|g| g.temperature).is_some();
-    let mut percent_row = |name, value, color, temperature| {
-        percent_row(ui, look, name, value, color, temperature, temperatures);
+/// Una métrica en una sola línea. Con `reserve` deja hueco a la temperatura
+/// aunque no la tenga. Falso si su fuente no está disponible.
+fn compact_row(ui: &mut Ui, look: &Look, metric: Metric, m: &Metrics, reserve: bool) -> bool {
+    let mut percent_row = |name, value, color, temperature: Option<f32>| {
+        let reserve = reserve || temperature.is_some();
+        percent_row(ui, look, name, value, color, temperature, reserve);
     };
     match metric {
         Metric::Cpu => m
@@ -311,6 +406,9 @@ fn section(ui: &mut Ui, look: &Look, metric: Metric, m: &Metrics, first: &mut bo
             if let Some(disk) = &m.disk {
                 gap(ui);
                 disk_section(ui, look, disk);
+                for drive in &disk.drives {
+                    drive_row(ui, look, drive);
+                }
             }
         }
     }
@@ -373,9 +471,6 @@ fn disk_section(ui: &mut Ui, look: &Look, disk: &Disk) {
         (format!("Escribe {}", speed(disk.write)), look.output),
     ];
     detail(ui, look, &parts);
-    for drive in &disk.drives {
-        drive_row(ui, look, drive);
-    }
 }
 
 fn drive_row(ui: &mut Ui, look: &Look, drive: &Drive) {
@@ -599,8 +694,8 @@ mod tests {
         }
     }
 
-    /// Dibuja sin ventana y devuelve el alto y el hueco de cada texto.
-    fn draw(compact: bool, scale: f32) -> (f32, Vec<(String, Rect)>) {
+    /// Dibuja sin ventana y devuelve el tamaño y el hueco de cada texto.
+    fn draw(compact: bool, horizontal: bool, scale: f32) -> (Vec2, Vec<(String, Rect)>) {
         let config = Config {
             scale,
             ..Config::default()
@@ -608,18 +703,20 @@ mod tests {
         let look = Look::new(&config, egui::Theme::Dark, None);
         let ctx = egui::Context::default();
         fonts::install(&ctx);
+        let width = if horizontal {
+            bar_width(&config, &sample(), compact) * scale
+        } else {
+            width(compact, scale)
+        };
         let input = || egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                Pos2::ZERO,
-                vec2(width(compact, scale), 2000.0),
-            )),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 2000.0))),
             ..Default::default()
         };
-        let mut height = 0.0;
+        let mut size = Vec2::ZERO;
         let mut texts = Vec::new();
         for _ in 0..2 {
             let mut output = ctx.run_ui(input(), |ui| {
-                height = show(ui, &look, &config, &sample(), &[], compact);
+                size = show(ui, &look, &config, &sample(), &[], compact, horizontal);
             });
             output.textures_delta.clear();
             texts = output
@@ -634,27 +731,30 @@ mod tests {
                 })
                 .collect();
         }
-        (height, texts)
+        (size, texts)
     }
+
+    /// Modo compacto y barra horizontal.
+    const LAYOUTS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
 
     /// Con los valores más largos, ningún texto pisa a otro ni se sale.
     #[test]
     fn texts_fit_in_every_mode_and_scale() {
-        for compact in [false, true] {
+        for (compact, horizontal) in LAYOUTS {
             for scale in [0.8, 1.0, 1.5, 2.0] {
-                let (_, texts) = draw(compact, scale);
+                let (size, texts) = draw(compact, horizontal, scale);
                 assert!(texts.len() > 10);
                 for (i, (a, ra)) in texts.iter().enumerate() {
                     assert!(
-                        ra.left() >= 0.0 && ra.right() <= width(compact, scale),
-                        "«{a}» se sale (compacto {compact}, escala {scale})"
+                        ra.left() >= 0.0 && ra.right() <= size.x,
+                        "«{a}» se sale (compacto {compact}, barra {horizontal}, escala {scale})"
                     );
                     for (b, rb) in &texts[i + 1..] {
                         // Cada fila deja aire vertical; un roce de 1-2 px no es solape.
                         let shared = ra.intersect(*rb);
                         assert!(
                             shared.width() <= 0.0 || shared.height() <= 3.0 * scale,
-                            "«{a}» pisa «{b}» (compacto {compact}, escala {scale})"
+                            "«{a}» pisa «{b}» (compacto {compact}, barra {horizontal}, escala {scale})"
                         );
                     }
                 }
@@ -663,11 +763,22 @@ mod tests {
     }
 
     #[test]
-    fn height_follows_the_scale() {
-        for compact in [false, true] {
-            let (normal, double) = (draw(compact, 1.0).0, draw(compact, 2.0).0);
-            assert!((double - normal * 2.0).abs() <= 6.0, "{normal} {double}");
+    fn size_follows_the_scale() {
+        for (compact, horizontal) in LAYOUTS {
+            let normal = draw(compact, horizontal, 1.0).0;
+            let double = draw(compact, horizontal, 2.0).0;
+            let error = (double - normal * 2.0).abs();
+            assert!(error.max_elem() <= 6.0, "{normal} {double}");
         }
+    }
+
+    #[test]
+    fn horizontal_bar_is_low_and_wide() {
+        let (size, texts) = draw(false, true, 1.0);
+        assert!(size.y < 130.0 && size.x > 4.0 * size.y, "{size}");
+        assert!(texts.iter().any(|(t, _)| t == "Espacio"));
+        let (size, _) = draw(true, true, 1.0);
+        assert!(size.y <= 40.0, "{size}");
     }
 
     #[test]

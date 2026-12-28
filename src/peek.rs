@@ -59,23 +59,23 @@ impl Peek {
 }
 
 /// Lo que se desplaza el panel cuando está escondido del todo. En una esquina
-/// sale por el lado.
+/// sale por arriba o por abajo.
 pub fn hidden_offset(dock: Dock, size: Vec2) -> Vec2 {
     match (dock.horizontal, dock.vertical) {
-        (Some(Horizontal::Left), _) => vec2(-size.x, 0.0),
-        (Some(Horizontal::Right), _) => vec2(size.x, 0.0),
-        (None, Some(Vertical::Top)) => vec2(0.0, -size.y),
-        (None, Some(Vertical::Bottom)) => vec2(0.0, size.y),
+        (_, Some(Vertical::Top)) => vec2(0.0, -size.y),
+        (_, Some(Vertical::Bottom)) => vec2(0.0, size.y),
+        (Some(Horizontal::Left), None) => vec2(-size.x, 0.0),
+        (Some(Horizontal::Right), None) => vec2(size.x, 0.0),
         (None, None) => Vec2::ZERO,
     }
 }
 
 /// Hueco de la pestaña dentro de la ventana `area`: en la esquina o, si solo
-/// toca un borde, en su centro.
+/// toca un borde, en su centro. Arriba y abajo es horizontal; en los lados,
+/// vertical.
 pub fn tab(area: Rect, dock: Dock, scale: f32) -> Rect {
     let thickness = TAB_THICKNESS * scale;
-    let side = dock.horizontal.is_some();
-    let size = if side {
+    let size = if dock.vertical.is_none() {
         vec2(thickness, (TAB_LENGTH * scale).min(area.height()))
     } else {
         vec2((TAB_LENGTH * scale).min(area.width()), thickness)
@@ -140,6 +140,14 @@ mod tests {
         let corner = Dock::corner(Horizontal::Right, Vertical::Bottom);
         let t = tab(area, corner, 1.0);
         assert_eq!(t.max, area.max);
+        assert_eq!(t.size(), vec2(72.0, 9.0));
+
+        let right = Dock {
+            horizontal: Some(Horizontal::Right),
+            vertical: None,
+        };
+        let t = tab(area, right, 1.0);
+        assert_eq!((t.right(), t.center().y), (240.0, 250.0));
         assert_eq!(t.size(), vec2(9.0, 72.0));
 
         let top = Dock {

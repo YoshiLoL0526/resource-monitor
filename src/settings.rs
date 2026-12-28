@@ -188,6 +188,7 @@ impl Settings {
         ui.checkbox(&mut config.auto_hide, "Esconder al pegarlo a un borde")
             .on_hover_text(
                 "Solo queda una pestaña: lleva el cursor hasta ella para ver el widget. \
+                 Arriba y abajo se convierte en una barra horizontal. \
                  Mientras esta ventana esté abierta no se esconde.",
             );
 

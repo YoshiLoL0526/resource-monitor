@@ -46,7 +46,8 @@ level = "top"
 click_through = false
 
 # true = pegado a un borde, se esconde y solo deja una pestaña; se muestra al
-# llevar el cursor hasta ella. Mientras está pegado, siempre queda por encima.
+# llevar el cursor hasta ella. Arriba y abajo es una barra horizontal. Mientras
+# está pegado, siempre queda por encima.
 auto_hide = false
 
 [alerts]
@@ -396,7 +397,8 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
 #[serde(default)]
 pub struct State {
     pub position: Option<[f32; 2]>,
-    /// Alto en puntos, para abrir la ventana ya con su tamaño.
+    /// Tamaño en puntos, para abrir la ventana ya con él.
+    pub width: Option<f32>,
     pub height: Option<f32>,
     pub compact: bool,
     pub dock: Dock,
@@ -524,6 +526,7 @@ mod tests {
         assert_eq!(State::load(&path), State::default());
         let state = State {
             position: Some([-120.0, 33.5]),
+            width: Some(184.0),
             height: Some(110.0),
             compact: true,
             dock: Dock {

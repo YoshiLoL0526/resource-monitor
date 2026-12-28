@@ -343,16 +343,26 @@ impl Dock {
 const MARGIN: i32 = 16;
 
 /// Posición para abrir una ventana de `size` junto a `widget` sin taparse:
-/// a su derecha si cabe, y si no, a su izquierda.
+/// a su derecha si cabe, si no a su izquierda, y si es muy ancho, debajo o
+/// encima.
 pub fn beside(work: Area, widget: Area, size: [i32; 2]) -> [i32; 2] {
     let right = widget.right + MARGIN;
-    let x = if right + size[0] <= work.right {
-        right
+    let left = widget.left - MARGIN - size[0];
+    let below = widget.bottom + MARGIN;
+    let (x, y) = if right + size[0] <= work.right {
+        (right, widget.top)
+    } else if left >= work.left {
+        (left, widget.top)
+    } else if below + size[1] <= work.bottom {
+        (widget.left, below)
     } else {
-        (widget.left - MARGIN - size[0]).max(work.left)
+        (widget.left, widget.top - MARGIN - size[1])
     };
-    let lowest = (work.bottom - size[1]).max(work.top);
-    [x, widget.top.clamp(work.top, lowest)]
+    let last = |start: i32, end: i32, size: i32| (end - size).max(start);
+    [
+        x.clamp(work.left, last(work.left, work.right, size[0])),
+        y.clamp(work.top, last(work.top, work.bottom, size[1])),
+    ]
 }
 
 /// Nombre de un objeto de Windows propio de esta configuración, acabado en cero.
@@ -516,6 +526,14 @@ mod tests {
         assert_eq!(beside(work, area(40, 40, 280, 588), size), [296, 40]);
         // Sin hueco a la derecha ni por debajo.
         assert_eq!(beside(work, area(1664, 476, 1904, 1024), size), [1248, 440]);
+    }
+
+    #[test]
+    fn settings_open_below_or_above_a_wide_bar() {
+        let work = area(0, 0, 1920, 1032);
+        let size = [396, 780];
+        assert_eq!(beside(work, area(380, 0, 1540, 112), size), [380, 128]);
+        assert_eq!(beside(work, area(380, 920, 1540, 1032), size), [380, 124]);
     }
 
     #[test]

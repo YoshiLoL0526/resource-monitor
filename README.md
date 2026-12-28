@@ -36,6 +36,7 @@ El instalador no está firmado, así que Windows puede mostrar un aviso de Smart
 
 Actívalo en **Configuración → Esconder al pegarlo a un borde** y pega el widget a una esquina o a un lado. Está pensado para jugar:
 
+- Arriba y abajo, esquinas incluidas, el widget pasa a ser una barra horizontal; con el modo compacto, de una sola línea.
 - Escondido, los clics lo atraviesan y siempre queda por encima de las demás ventanas.
 - No se abre al pasar de largo, con un botón del ratón pulsado ni si el juego oculta el cursor.
 - En pantalla completa exclusiva Windows no deja dibujar encima: usa el modo ventana sin bordes.

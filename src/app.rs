@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    self, PointerButton, Sense, Ui, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel, vec2,
+    self, PointerButton, Sense, Ui, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -65,6 +65,8 @@ pub struct App {
     saved_state: State,
     last_position: Option<[i32; 2]>,
     dragging: bool,
+    /// Disposición con la que se dio tamaño a la ventana por última vez.
+    arranged_horizontal: bool,
     settings: Option<Settings>,
     /// Dónde se abrió la ventana de ajustes, en puntos.
     settings_position: Option<egui::Pos2>,
@@ -171,6 +173,7 @@ impl App {
             saved_state: state,
             last_position: None,
             dragging: false,
+            arranged_horizontal: false,
             settings: open_settings.then(Settings::new),
             settings_position: None,
         })
@@ -181,8 +184,33 @@ impl App {
         self.config.auto_hide && self.state.dock.is_docked() && !self.dragging
     }
 
+    /// Verdadero si el panel es una barra: al esconderse arriba o abajo. No
+    /// cambia durante el arrastre, solo al soltarlo.
+    fn horizontal(&self) -> bool {
+        self.config.auto_hide && self.state.dock.vertical.is_some()
+    }
+
+    /// Escala elegida, reducida si la barra no cabe a lo ancho.
+    fn scale(&self, ctx: &egui::Context, metrics: &Metrics) -> f32 {
+        let scale = self.config.scale;
+        match self.window.work_area() {
+            Some(work) if self.horizontal() => {
+                let available = (work.right - work.left) as f32 / ctx.pixels_per_point();
+                let needed = widget::bar_width(&self.config, metrics, self.state.compact);
+                scale.min(available / needed)
+            }
+            _ => scale,
+        }
+    }
+
     /// Decide si el widget está a la vista y devuelve cuánto: de 0 a 1.
-    fn update_peek(&mut self, ctx: &egui::Context, area: egui::Rect, ready: bool) -> f32 {
+    fn update_peek(
+        &mut self,
+        ctx: &egui::Context,
+        area: egui::Rect,
+        ready: bool,
+        scale: f32,
+    ) -> f32 {
         let id = egui::Id::unique("peek");
         let window = self.window.area().filter(|_| self.hides());
         let Some(window) = window else {
@@ -207,7 +235,7 @@ impl App {
         self.cursor.set_zone(Some(if open {
             window
         } else {
-            let tab = peek::tab(area, self.state.dock, self.config.scale);
+            let tab = peek::tab(area, self.state.dock, scale);
             peek::tab_zone(window, tab, ctx.pixels_per_point())
         }));
         let time = if self.config.animations {
@@ -329,9 +357,18 @@ impl App {
         }
     }
 
-    /// Dibuja el panel o, si está escondido, la pestaña. Devuelve su alto.
-    fn draw(&self, ui: &mut Ui, area: egui::Rect, metrics: &Metrics, shown: f32) -> f32 {
+    /// Dibuja el panel o, si está escondido, la pestaña. Devuelve el tamaño
+    /// que necesita el panel.
+    fn draw(
+        &self,
+        ui: &mut Ui,
+        area: egui::Rect,
+        metrics: &Metrics,
+        shown: f32,
+        scale: f32,
+    ) -> egui::Vec2 {
         let mut look = Look::new(&self.config, ui.ctx().theme(), self.accent);
+        look.scale = scale;
         if !self.peek.is_open() {
             // Escondido no se ven: no merece la pena redibujar por ellas.
             look.transition = 0.0;
@@ -359,8 +396,9 @@ impl App {
         let transform = egui::emath::TSTransform::from_translation(offset);
         ui.with_visual_transform(transform, |ui| {
             widget::background(ui, &look, area, dock);
-            let compact = self.state.compact;
-            widget::show(ui, &look, &self.config, metrics, &warnings, compact)
+            let (compact, horizontal) = (self.state.compact, self.horizontal());
+            let config = &self.config;
+            widget::show(ui, &look, config, metrics, &warnings, compact, horizontal)
         })
         .inner
     }
@@ -395,6 +433,7 @@ impl App {
         let old = [area.right - area.left, area.bottom - area.top];
         let mut size = old;
         if let Some(content) = content {
+            self.state.width = Some(content.x);
             self.state.height = Some(content.y);
             let scale = ctx.pixels_per_point();
             let wanted = [content.x, content.y].map(|v| (v * scale).round() as i32);
@@ -404,6 +443,10 @@ impl App {
             }
         }
         let mut position = self.state.dock.position(work, size, current);
+        if self.state.dock.horizontal.is_none() && self.state.dock.vertical.is_some() {
+            // Arriba o abajo crece hacia los dos lados: la pestaña no se mueve.
+            position[0] += (old[0] - size[0]) / 2;
+        }
         // Suelto cerca del borde: que al expandirse no se salga de la pantalla.
         let limits = [(work.left, work.right), (work.top, work.bottom)];
         for (i, (start, end)) in limits.into_iter().enumerate() {
@@ -414,6 +457,11 @@ impl App {
         if position != current || size != old {
             self.window.set_area(position, size);
             ctx.request_repaint();
+        }
+        if content.is_some() && self.arranged_horizontal != self.horizontal() {
+            self.arranged_horizontal = self.horizontal();
+            // Al cambiar de forma podría tapar los ajustes: se recolocan.
+            self.settings_position = None;
         }
     }
 
@@ -596,14 +644,12 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
-        let shown = self.update_peek(&ctx, area, metrics.ready);
+        let scale = self.scale(&ctx, &metrics);
+        let shown = self.update_peek(&ctx, area, metrics.ready, scale);
         self.sync_window(&ctx);
-        let height = self.draw(ui, area, &metrics, shown);
-        // Hasta la primera lectura no se sabe el alto definitivo.
-        let size = metrics
-            .ready
-            .then(|| vec2(widget::width(self.state.compact, self.config.scale), height));
-        self.arrange(&ctx, size);
+        let size = self.draw(ui, area, &metrics, shown, scale);
+        // Hasta la primera lectura no se sabe el tamaño definitivo.
+        self.arrange(&ctx, metrics.ready.then_some(size));
 
         self.settings_window(&ctx);
     }
