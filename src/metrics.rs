@@ -46,6 +46,7 @@ pub struct Metrics {
 pub struct Cpu {
     pub percent: f32,
     pub cores: Vec<f32>,
+    pub temperature: Option<f32>,
     pub history: History,
 }
 
@@ -61,7 +62,8 @@ pub struct Gpu {
     pub percent: f32,
     pub vram_used: u64,
     pub vram_total: u64,
-    pub temperature: Option<u32>,
+    pub temperature: Option<f32>,
+    pub fan_percent: Option<u32>,
     pub watts: Option<f32>,
     pub history: History,
 }

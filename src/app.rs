@@ -11,7 +11,8 @@ use eframe::egui::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::collector::{self, Shared};
-use crate::config::{Config, Level, Paths, State};
+use crate::config::{Config, Level, Paths, State, Theme};
+use crate::look::Look;
 use crate::settings::{self, Request, Settings};
 use crate::tray::{self, Action, AppMenu, Tray};
 use crate::widget;
@@ -60,6 +61,13 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+fn egui_theme(theme: Theme) -> egui::Theme {
+    match theme {
+        Theme::Dark => egui::Theme::Dark,
+        Theme::Light => egui::Theme::Light,
+    }
+}
+
 pub fn window_level(level: Level) -> WindowLevel {
     match level {
         Level::Top => WindowLevel::AlwaysOnTop,
@@ -79,7 +87,9 @@ impl App {
         open_settings: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let ctx = &cc.egui_ctx;
-        ctx.set_theme(egui::Theme::Dark);
+        ctx.set_theme(egui_theme(config.theme));
+        // El tamaño se cambia en los ajustes; Ctrl y + lo descuadraría.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
             return Err("se esperaba una ventana de Windows".into());
@@ -153,6 +163,9 @@ impl App {
         if old.level != self.config.level {
             let level = window_level(self.config.level);
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::WindowLevel(level));
+        }
+        if old.theme != self.config.theme {
+            ctx.set_theme(egui_theme(self.config.theme));
         }
         if old.click_through != self.config.click_through {
             self.apply_click_through(ctx);
@@ -332,6 +345,7 @@ impl App {
             // Si no, el widget "siempre visible" podría taparla.
             .with_window_level(WindowLevel::AlwaysOnTop);
         let mut config = self.config.clone();
+        let temperature = self.metrics.lock().cpu.as_ref().and_then(|c| c.temperature);
         let (request, closed, idle) =
             ctx.show_viewport_immediate(settings_id(), builder, |ui, _| {
                 let request = egui::CentralPanel::default()
@@ -339,7 +353,13 @@ impl App {
                         egui::ScrollArea::vertical()
                             .show(ui, |ui| {
                                 let error = self.config_error.as_deref();
-                                settings.show(ui, &mut config, error, self.tray.is_some())
+                                settings.show(
+                                    ui,
+                                    &mut config,
+                                    error,
+                                    self.tray.is_some(),
+                                    temperature,
+                                )
                             })
                             .inner
                     })
@@ -440,7 +460,8 @@ impl eframe::App for App {
         } else {
             self.state.dock
         };
-        widget::background(ui, area, self.config.opacity, dock);
+        let look = Look::new(&self.config);
+        widget::background(ui, &look, area, dock);
         let id = ui.scope_id().with("background");
         let background = ui.interact(area, id, Sense::click_and_drag());
         if background.drag_started_by(PointerButton::Primary) {
@@ -461,9 +482,11 @@ impl eframe::App for App {
             .filter_map(|w| w.as_deref())
             .collect();
         let compact = self.state.compact;
-        let height = widget::show(ui, &self.config, &metrics, &warnings, compact);
+        let height = widget::show(ui, &look, &self.config, &metrics, &warnings, compact);
         // Hasta la primera lectura no se sabe el alto definitivo.
-        let size = metrics.ready.then(|| vec2(widget::width(compact), height));
+        let size = metrics
+            .ready
+            .then(|| vec2(widget::width(compact, look.scale), height));
         self.arrange(&ctx, size);
 
         self.settings_window(&ctx);

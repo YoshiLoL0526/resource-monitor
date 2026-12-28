@@ -1,5 +1,6 @@
 //! Hilo que lee las métricas del sistema y las publica para la interfaz.
 
+mod cpu_temperature;
 pub mod disk;
 mod gpu;
 pub mod network;
@@ -40,7 +41,7 @@ fn sources(config: &Config) -> Vec<Box<dyn Source>> {
         Err(e) => eprintln!("fuente no disponible: {e}"),
     };
     if shows(Metric::Cpu) || shows(Metric::Ram) {
-        add(system::SystemSource::new().map(|s| Box::new(s) as _));
+        add(system::SystemSource::new(config).map(|s| Box::new(s) as _));
     }
     if shows(Metric::Gpu) {
         add(Ok(Box::new(gpu::GpuSource::new())));
@@ -58,6 +59,7 @@ fn sources(config: &Config) -> Vec<Box<dyn Source>> {
 /// o cambiar el intervalo no lo necesita.
 fn needs_rebuild(old: &Config, new: &Config) -> bool {
     old.network != new.network
+        || old.cpu != new.cpu
         || old.disk != new.disk
         || Metric::ALL
             .iter()

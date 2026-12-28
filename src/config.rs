@@ -27,11 +27,30 @@ interval_ms = 1000
 # Opacidad del fondo (de 0.1 a 1.0).
 opacity = 0.85
 
+# "dark" (oscuro) o "light" (claro).
+theme = "dark"
+
+# Tamaño del widget (de 0.5 a 3.0).
+scale = 1.0
+
 # "top" = siempre visible, "normal" = como cualquier ventana, "bottom" = al fondo.
 level = "top"
 
 # true = los clics atraviesan el widget. Se desactiva aquí o desde la bandeja.
 click_through = false
+
+[alerts]
+# Colorea en rojo los valores que alcanzan estos límites.
+enabled = true
+# Porcentaje de CPU, RAM, GPU y espacio ocupado en disco.
+usage = 90
+# Grados centígrados de CPU y GPU.
+temperature = 85
+
+[cpu]
+# La temperatura de la CPU se lee de LibreHardwareMonitor si está abierto y con
+# "Options > Remote Web Server" activado. Vacío = no consultarla.
+temperature_server = "127.0.0.1:8085"
 
 [network]
 # Nombre del adaptador, p. ej. "Ethernet". Vacío = todos los físicos.
@@ -84,6 +103,54 @@ impl Level {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Dark,
+    Light,
+}
+
+impl Theme {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlertsConfig {
+    pub enabled: bool,
+    pub usage: u8,
+    pub temperature: u8,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            usage: 90,
+            temperature: 85,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CpuConfig {
+    pub temperature_server: String,
+}
+
+impl Default for CpuConfig {
+    fn default() -> Self {
+        Self {
+            temperature_server: "127.0.0.1:8085".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkConfig {
@@ -102,8 +169,12 @@ pub struct Config {
     pub metrics: Vec<Metric>,
     pub interval_ms: u64,
     pub opacity: f32,
+    pub theme: Theme,
+    pub scale: f32,
     pub level: Level,
     pub click_through: bool,
+    pub alerts: AlertsConfig,
+    pub cpu: CpuConfig,
     pub network: NetworkConfig,
     pub disk: DiskConfig,
 }
@@ -116,6 +187,10 @@ impl Default for Config {
             opacity: 0.85,
             level: Level::Top,
             click_through: false,
+            theme: Theme::Dark,
+            scale: 1.0,
+            alerts: AlertsConfig::default(),
+            cpu: CpuConfig::default(),
             network: NetworkConfig::default(),
             disk: DiskConfig::default(),
         }
@@ -126,6 +201,7 @@ impl Config {
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
         config.opacity = config.opacity.clamp(0.1, 1.0);
+        config.scale = config.scale.clamp(0.5, 3.0);
         let mut seen = Vec::new();
         config.metrics.retain(|m| {
             let new = !seen.contains(m);
@@ -193,18 +269,39 @@ impl Config {
             set(root, "interval_ms", self.interval_ms as i64);
         }
         if old.opacity != self.opacity {
-            // Dos decimales: evita escribir 0.8500000238418579.
-            set(
-                root,
-                "opacity",
-                (f64::from(self.opacity) * 100.0).round() / 100.0,
-            );
+            set(root, "opacity", two_decimals(self.opacity));
         }
         if old.level != self.level {
             set(root, "level", self.level.key());
         }
         if old.click_through != self.click_through {
             set(root, "click_through", self.click_through);
+        }
+        if old.theme != self.theme {
+            set(root, "theme", self.theme.key());
+        }
+        if old.scale != self.scale {
+            set(root, "scale", two_decimals(self.scale));
+        }
+        if old.alerts != self.alerts {
+            let table = section(root, "alerts")?;
+            if old.alerts.enabled != self.alerts.enabled {
+                set(table, "enabled", self.alerts.enabled);
+            }
+            if old.alerts.usage != self.alerts.usage {
+                set(table, "usage", i64::from(self.alerts.usage));
+            }
+            if old.alerts.temperature != self.alerts.temperature {
+                set(table, "temperature", i64::from(self.alerts.temperature));
+            }
+        }
+        if old.cpu != self.cpu {
+            let table = section(root, "cpu")?;
+            set(
+                table,
+                "temperature_server",
+                self.cpu.temperature_server.as_str(),
+            );
         }
         if old.network != self.network {
             let table = section(root, "network")?;
@@ -224,6 +321,11 @@ impl Config {
         }
         write(path, TEMPLATE)
     }
+}
+
+/// Evita escribir 0.8500000238418579.
+fn two_decimals(value: f32) -> f64 {
+    (f64::from(value) * 100.0).round() / 100.0
 }
 
 fn section<'a>(
@@ -358,6 +460,10 @@ mod tests {
         c.click_through = true;
         c.level = Level::Bottom;
         c.network.interface = "Wi-Fi".into();
+        c.theme = Theme::Light;
+        c.scale = 1.25;
+        c.alerts.usage = 75;
+        c.cpu.temperature_server = String::new();
         let saved = c.edit(text).unwrap();
         assert!(saved.contains("# mío\ninterval_ms = 2000 # rápido"));
         assert!(saved.contains("drives = ['c'] # solo C"));

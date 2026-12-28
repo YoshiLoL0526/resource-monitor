@@ -5,6 +5,7 @@ mod app;
 mod autostart;
 mod collector;
 mod config;
+mod look;
 mod metrics;
 mod settings;
 mod tray;
@@ -39,7 +40,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Resource Monitor")
-            .with_inner_size(widget::initial_size(&state))
+            .with_inner_size(widget::initial_size(&state, config.scale))
             .with_decorations(false)
             .with_transparent(true)
             .with_has_shadow(false)

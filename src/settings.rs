@@ -1,14 +1,14 @@
 //! Contenido de la ventana de ajustes. Modifica una copia de la configuración;
 //! aplicarla y guardarla es cosa de `app`.
 
-use eframe::egui::{self, Color32, ComboBox, Slider, SliderClamping, Ui, vec2};
+use eframe::egui::{self, Color32, ComboBox, DragValue, Slider, SliderClamping, Ui, vec2};
 
 use crate::autostart;
 use crate::collector::{disk, network};
-use crate::config::{Config, Level, Metric};
+use crate::config::{Config, Level, Metric, Theme};
 use crate::win::{Area, Dock, Horizontal, Monitor, Vertical, monitors};
 
-pub const SIZE: [f32; 2] = [380.0, 555.0];
+pub const SIZE: [f32; 2] = [380.0, 690.0];
 
 /// Lo que se pide a `app` además de los cambios en la configuración.
 pub enum Request {
@@ -44,13 +44,20 @@ impl Settings {
         config: &mut Config,
         config_error: Option<&str>,
         has_tray: bool,
+        cpu_temperature: Option<f32>,
     ) -> Option<Request> {
         let mut request = None;
         ui.spacing_mut().item_spacing.y = 7.0;
-        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(200);
+        let gray = if ui.visuals().dark_mode { 200 } else { 50 };
+        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(gray);
+        let warning = if ui.visuals().dark_mode {
+            Color32::from_rgb(255, 180, 90)
+        } else {
+            Color32::from_rgb(160, 85, 0)
+        };
 
         if let Some(error) = config_error {
-            ui.colored_label(Color32::from_rgb(255, 180, 90), error);
+            ui.colored_label(warning, error);
             ui.label("Corrige el archivo o vuelve a los valores por defecto.");
             ui.horizontal(|ui| {
                 if ui.button("Abrir config.toml").clicked() {
@@ -99,6 +106,25 @@ impl Settings {
                 }
                 ui.end_row();
 
+                ui.label("Tema");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut config.theme, Theme::Dark, "Oscuro");
+                    ui.selectable_value(&mut config.theme, Theme::Light, "Claro");
+                });
+                ui.end_row();
+
+                ui.label("Tamaño");
+                ComboBox::from_id_salt("scale")
+                    .selected_text(format!("{:.0} %", config.scale * 100.0))
+                    .show_ui(ui, |ui| {
+                        for percent in [80, 90, 100, 110, 125, 150, 175, 200] {
+                            let scale = percent as f32 / 100.0;
+                            let name = format!("{percent} %");
+                            ui.selectable_value(&mut config.scale, scale, name);
+                        }
+                    });
+                ui.end_row();
+
                 ui.label("Ventana");
                 ComboBox::from_id_salt("level")
                     .selected_text(level_name(config.level))
@@ -131,6 +157,26 @@ impl Settings {
                 ui.label("Unidades");
                 ui.horizontal_wrapped(|ui| drive_list(ui, &self.drives, &mut config.disk.drives));
                 ui.end_row();
+
+                ui.label("Temp. de CPU");
+                match cpu_temperature {
+                    Some(t) => ui.label(format!("{t:.0} °C (LibreHardwareMonitor)")),
+                    None => ui.label("Necesita LibreHardwareMonitor").on_hover_text(
+                        "Windows no ofrece este dato. Abre LibreHardwareMonitor y activa \
+                         Options > Remote Web Server > Run.",
+                    ),
+                };
+                ui.end_row();
+
+                ui.checkbox(&mut config.alerts.enabled, "Alertas");
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(config.alerts.enabled, |ui| {
+                        limit(ui, &mut config.alerts.usage, 50..=100, " %");
+                        ui.label("de uso o");
+                        limit(ui, &mut config.alerts.temperature, 40..=110, " °C");
+                    });
+                });
+                ui.end_row();
             });
 
         ui.add_enabled(
@@ -147,7 +193,7 @@ impl Settings {
             self.autostart = autostart::is_enabled();
         }
         if let Some(error) = &self.autostart_error {
-            ui.colored_label(Color32::from_rgb(255, 180, 90), error);
+            ui.colored_label(warning, error);
         }
 
         ui.add_space(6.0);
@@ -196,6 +242,16 @@ impl Settings {
         }
         request
     }
+}
+
+/// Número editable. Un valor del archivo fuera del rango se respeta.
+fn limit(ui: &mut Ui, value: &mut u8, range: std::ops::RangeInclusive<u8>, suffix: &str) {
+    let drag = DragValue::new(value)
+        .range(range)
+        .clamp_existing_to_range(false)
+        .suffix(suffix);
+    ui.add(drag)
+        .on_hover_text("Arrastra o haz clic para escribir");
 }
 
 fn metric_name(metric: Metric) -> &'static str {
@@ -281,6 +337,7 @@ fn toggle_drive(available: &[String], selected: &mut Vec<String>, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AlertsConfig;
 
     #[test]
     fn empty_drive_list_means_all() {
@@ -304,12 +361,18 @@ mod tests {
                 metrics: vec![Metric::Disk, Metric::Cpu],
                 interval_ms,
                 opacity: 0.333,
+                scale: 1.33,
+                alerts: AlertsConfig {
+                    enabled: true,
+                    usage: 20,
+                    temperature: 200,
+                },
                 ..Config::default()
             };
             let before = config.clone();
             let ctx = egui::Context::default();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                assert!(settings.show(ui, &mut config, None, true).is_none());
+                assert!(settings.show(ui, &mut config, None, true, None).is_none());
             });
             output.textures_delta.clear();
             assert_eq!(config, before);
@@ -331,7 +394,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                if let Some(r) = settings.show(ui, config, None, true) {
+                if let Some(r) = settings.show(ui, config, None, true, None) {
                     request = Some(r);
                 }
             });
@@ -378,6 +441,10 @@ mod tests {
         assert_eq!(c.metrics.last(), Some(&Metric::Ram));
         click(&ctx, s, c, "Dejar pasar los clics");
         assert!(c.click_through);
+        click(&ctx, s, c, "Claro");
+        assert_eq!(c.theme, Theme::Light);
+        click(&ctx, s, c, "Alertas");
+        assert!(!c.alerts.enabled);
 
         let work = s.monitors[0].work;
         assert!(matches!(
