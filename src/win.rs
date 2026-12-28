@@ -4,15 +4,21 @@
 //! escalas distintas.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, RECT, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO,
     MonitorFromWindow,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW,
+    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsIconic, MONITORINFOF_PRIMARY, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SetWindowPos,
@@ -150,18 +156,110 @@ pub fn work_area_of(window: Area) -> Option<Area> {
         .or(list.first().map(|m| m.work))
 }
 
-/// Falso si ya hay otro widget abierto con la misma configuración.
-/// El mutex se mantiene hasta que termina el proceso.
-pub fn is_first_instance(config: &Path) -> bool {
+/// Nombre de un objeto de Windows propio de esta configuración, acabado en cero.
+fn object_name(config: &Path, kind: &str) -> Vec<u16> {
     let mut hasher = DefaultHasher::new();
     config.hash(&mut hasher);
-    let name = format!("Local\\resource-monitor-{:x}\0", hasher.finish());
-    let name: Vec<u16> = name.encode_utf16().collect();
-    // SAFETY: `name` termina en cero. El handle no se cierra a propósito.
-    unsafe {
-        CreateMutexW(null(), 0, name.as_ptr());
-        GetLastError() != ERROR_ALREADY_EXISTS
+    format!("Local\\resource-monitor-{kind}-{:x}\0", hasher.finish())
+        .encode_utf16()
+        .collect()
+}
+
+/// Lo que otro proceso puede pedir al widget abierto.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Signal {
+    Show,
+    Quit,
+}
+
+impl Signal {
+    const ALL: [Self; 2] = [Self::Show, Self::Quit];
+
+    fn name(self, config: &Path) -> Vec<u16> {
+        let kind = match self {
+            Self::Show => "show",
+            Self::Quit => "quit",
+        };
+        object_name(config, kind)
     }
+
+    /// Falso si no hay ningún widget abierto.
+    pub fn send(self, config: &Path) -> bool {
+        // SAFETY: el nombre termina en cero y el handle se cierra aquí mismo.
+        unsafe {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, self.name(config).as_ptr());
+            if event.is_null() {
+                return false;
+            }
+            let sent = SetEvent(event) != 0;
+            CloseHandle(event);
+            sent
+        }
+    }
+}
+
+/// Marca que este es el único widget abierto con su configuración.
+pub struct Instance(PathBuf);
+
+impl Instance {
+    /// `None` si ya hay otro. Los handles se mantienen hasta que termina el
+    /// proceso, así que no se cierran.
+    pub fn acquire(config: &Path) -> Option<Self> {
+        // SAFETY: el nombre termina en cero.
+        let first = unsafe {
+            CreateMutexW(null(), 0, object_name(config, "instance").as_ptr());
+            GetLastError() != ERROR_ALREADY_EXISTS
+        };
+        first.then(|| Self(config.to_owned()))
+    }
+
+    /// Avisa de las señales de otros procesos desde un hilo propio.
+    pub fn listen(self, on_signal: impl Fn(Signal) + Send + 'static) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name("signals".into())
+            .spawn(move || {
+                // SAFETY: los nombres terminan en cero; son eventos de reinicio automático.
+                let events = Signal::ALL
+                    .map(|s| unsafe { CreateEventW(null(), 0, 0, s.name(&self.0).as_ptr()) });
+                if events.iter().any(|e| e.is_null()) {
+                    return;
+                }
+                loop {
+                    // SAFETY: `events` contiene handles válidos que no se cierran.
+                    let result = unsafe {
+                        WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, INFINITE)
+                    };
+                    match Signal::ALL.get((result.wrapping_sub(WAIT_OBJECT_0)) as usize) {
+                        Some(signal) => on_signal(*signal),
+                        None => return,
+                    }
+                }
+            })?;
+        Ok(())
+    }
+}
+
+/// Pide al widget abierto que se cierre y espera a que termine.
+/// Falso si sigue abierto pasado `timeout`.
+pub fn quit_running(config: &Path, timeout: Duration) -> bool {
+    let name = object_name(config, "instance");
+    let running = || {
+        // SAFETY: el nombre termina en cero y el handle se cierra aquí mismo.
+        unsafe {
+            let mutex = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+            !mutex.is_null() && CloseHandle(mutex) != 0
+        }
+    };
+    let start = Instant::now();
+    while running() {
+        if start.elapsed() > timeout {
+            return false;
+        }
+        // Se repite por si el widget aún estaba arrancando.
+        Signal::Quit.send(config);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
 }
 
 #[cfg(test)]
@@ -214,7 +312,24 @@ mod tests {
     #[test]
     fn second_instance_is_detected() {
         let path = std::env::temp_dir().join(format!("rm-instance-{}", std::process::id()));
-        assert!(is_first_instance(&path));
-        assert!(!is_first_instance(&path));
+        assert!(!Signal::Show.send(&path), "todavía no hay nadie");
+        assert!(quit_running(&path, Duration::ZERO));
+
+        let first = Instance::acquire(&path).unwrap();
+        assert!(Instance::acquire(&path).is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        first
+            .listen(move |signal| {
+                let _ = tx.send(signal);
+            })
+            .unwrap();
+        while !Signal::Show.send(&path) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let wait = Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait), Ok(Signal::Show));
+        // El proceso sigue vivo, así que se agota la espera.
+        assert!(!quit_running(&path, Duration::from_millis(50)));
+        assert_eq!(rx.recv_timeout(wait), Ok(Signal::Quit));
     }
 }

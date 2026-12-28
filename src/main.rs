@@ -11,18 +11,29 @@ mod tray;
 mod widget;
 mod win;
 
+use std::time::Duration;
+
 use eframe::egui;
 
 use config::{Config, Paths};
+use win::{Instance, Signal};
 
 fn main() -> eframe::Result {
     let paths = Paths::new();
-    if !win::is_first_instance(&paths.config) {
-        return Ok(());
+    let has_arg = |name| std::env::args().any(|a| a == name);
+    // `--quit` cierra el widget abierto; lo usa el instalador.
+    if has_arg("--quit") {
+        let closed = win::quit_running(&paths.config, Duration::from_secs(5));
+        std::process::exit(if closed { 0 } else { 1 });
     }
+    let Some(instance) = Instance::acquire(&paths.config) else {
+        // Ya está abierto: quizá oculto, así que se muestra.
+        Signal::Show.send(&paths.config);
+        return Ok(());
+    };
     let (config, config_error) = Config::load(&paths.config);
     // `--settings` abre también la ventana de ajustes.
-    let open_settings = std::env::args().any(|a| a == "--settings");
+    let open_settings = has_arg("--settings");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -43,6 +54,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             Ok(Box::new(app::App::new(
                 cc,
+                instance,
                 paths,
                 config,
                 config_error,

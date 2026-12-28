@@ -1,7 +1,8 @@
 //! Une todo: ventana del widget, bandeja, ajustes y recarga de la configuración.
 
 use std::path::Path;
-use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
@@ -12,9 +13,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::collector::{self, Shared};
 use crate::config::{Config, Level, Paths, State};
 use crate::settings::{self, Request, Settings};
-use crate::tray::{Action, Tray};
+use crate::tray::{self, Action, Tray};
 use crate::widget;
-use crate::win::{Area, Corner, Window, beside, corner_position, work_area_of};
+use crate::win::{Area, Corner, Instance, Signal, Window, beside, corner_position, work_area_of};
 
 const DEFAULT_POSITION: [i32; 2] = [40, 40];
 /// Cada cuánto se mira si `config.toml` ha cambiado.
@@ -25,7 +26,10 @@ pub struct App {
     collector: Sender<Config>,
     window: Window,
     tray: Option<Tray>,
+    /// Órdenes de la bandeja y de otros procesos.
+    actions: Receiver<Action>,
     visible: bool,
+    icon: Arc<egui::IconData>,
 
     paths: Paths,
     config: Config,
@@ -62,6 +66,7 @@ pub fn window_level(level: Level) -> WindowLevel {
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        instance: Instance,
         paths: Paths,
         config: Config,
         config_error: Option<String>,
@@ -80,7 +85,16 @@ impl App {
             None => DEFAULT_POSITION,
         });
 
-        let (tray, warning) = match Tray::new(ctx) {
+        let (tx, actions) = channel();
+        let (signal_tx, signal_ctx) = (tx.clone(), ctx.clone());
+        instance.listen(move |signal| {
+            let _ = signal_tx.send(match signal {
+                Signal::Show => Action::Show,
+                Signal::Quit => Action::Quit,
+            });
+            signal_ctx.request_repaint();
+        })?;
+        let (tray, warning) = match Tray::new(ctx, tx) {
             Ok(tray) => (Some(tray), None),
             Err(e) => (None, Some(format!("Sin icono en la bandeja: {e}"))),
         };
@@ -93,7 +107,13 @@ impl App {
             collector,
             window,
             tray,
+            actions,
             visible: true,
+            icon: Arc::new(egui::IconData {
+                rgba: tray::icon_pixels(),
+                width: tray::ICON,
+                height: tray::ICON,
+            }),
             config_time: modified(&paths.config),
             config_checked: Instant::now(),
             paths,
@@ -256,6 +276,7 @@ impl App {
         let builder = ViewportBuilder::default()
             .with_position(position)
             .with_title("Configuración de Resource Monitor")
+            .with_icon(self.icon.clone())
             .with_inner_size(settings::SIZE)
             .with_resizable(false)
             .with_maximize_button(false)
@@ -337,8 +358,9 @@ impl eframe::App for App {
     /// Se ejecuta también con el widget oculto.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.reload_if_edited(ctx);
-        while let Some(action) = self.tray.as_ref().and_then(Tray::next) {
+        while let Ok(action) = self.actions.try_recv() {
             match action {
+                Action::Show => self.set_visible(ctx, true),
                 Action::Toggle => self.set_visible(ctx, !self.visible),
                 Action::Settings => self.open_settings(ctx),
                 Action::Quit => {

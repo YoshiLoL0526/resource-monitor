@@ -1,7 +1,7 @@
 //! Icono de la bandeja del sistema.
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::Sender;
 
 use eframe::egui;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -9,19 +9,21 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
+    Show,
     Toggle,
     Settings,
     Quit,
 }
 
-pub struct Tray {
-    _icon: TrayIcon,
-    actions: Receiver<Action>,
-}
+/// El icono desaparece al soltar este valor.
+pub struct Tray(#[allow(dead_code)] TrayIcon);
 
 impl Tray {
     /// Debe crearse en el hilo de la ventana.
-    pub fn new(ctx: &egui::Context) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(
+        ctx: &egui::Context,
+        tx: Sender<Action>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let menu = Menu::new();
         let toggle = MenuItem::new("Mostrar u ocultar", true, None);
         let settings = MenuItem::new("Configuración", true, None);
@@ -35,7 +37,6 @@ impl Tray {
             .with_menu_on_left_click(false)
             .build()?;
 
-        let (tx, actions) = channel();
         let ids = [
             (toggle.id().clone(), Action::Toggle),
             (settings.id().clone(), Action::Settings),
@@ -60,21 +61,14 @@ impl Tray {
                 click_ctx.request_repaint();
             }
         }));
-        Ok(Self {
-            _icon: icon,
-            actions,
-        })
-    }
-
-    pub fn next(&self) -> Option<Action> {
-        self.actions.try_recv().ok()
+        Ok(Self(icon))
     }
 }
 
-const ICON: u32 = 32;
+pub const ICON: u32 = 32;
 
 /// Tres barras de colores sobre fondo transparente.
-fn icon_pixels() -> Vec<u8> {
+pub fn icon_pixels() -> Vec<u8> {
     const BARS: [(u32, u32, [u8; 3]); 3] = [
         (3, 16, [86, 180, 255]),
         (12, 5, [120, 215, 120]),
