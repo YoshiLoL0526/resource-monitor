@@ -2,7 +2,7 @@
 
 Widget de escritorio para Windows que muestra el uso de CPU, RAM, GPU, red y disco en tiempo real. Escrito en Rust.
 
-![El widget en tema oscuro, en tema claro, en modo compacto y escondido como pestaña](docs/widget.png)
+![El widget como barra horizontal, en una sola línea, en vertical con tema oscuro, claro y color de Windows, en modo compacto y escondido como pestaña](docs/widget.png)
 
 ## Características
 
