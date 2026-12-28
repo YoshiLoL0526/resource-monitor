@@ -18,7 +18,9 @@ Widget de escritorio para Windows que muestra el uso de CPU, RAM, GPU, red y dis
 
 Requiere Windows 10 u 11 de 64 bits. No necesita permisos de administrador.
 
-Por ahora no hay versiones publicadas: hay que [compilarlo](#compilar). El instalador no está firmado, así que Windows puede mostrar un aviso de SmartScreen al abrirlo.
+Descarga el instalador de la [última versión](https://github.com/YoshiLoL0526/resource-monitor/releases/latest) y ábrelo. También puedes [compilarlo](#compilar).
+
+El instalador no está firmado, así que Windows puede mostrar un aviso de SmartScreen: **Más información → Ejecutar de todas formas**.
 
 ## Uso
 
