@@ -6,11 +6,18 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, RECT, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
@@ -22,8 +29,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsIconic, MONITORINFOF_PRIMARY, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos,
+    CURSOR_SHOWING, CURSORINFO, GWL_EXSTYLE, GetCursorInfo, GetWindowLongW, GetWindowRect,
+    HWND_TOPMOST, IsIconic, MONITORINFOF_PRIMARY, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, WS_EX_TOPMOST,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +40,12 @@ pub struct Area {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+impl Area {
+    fn contains(self, p: POINT) -> bool {
+        (self.left..self.right).contains(&p.x) && (self.top..self.bottom).contains(&p.y)
+    }
 }
 
 impl From<RECT> for Area {
@@ -70,6 +84,87 @@ pub fn mouse_button_down() -> bool {
         // SAFETY: solo consulta el estado de una tecla.
         .map(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
         .contains(&true)
+}
+
+/// Posición del cursor, o `None` si está oculto, como en los juegos que lo
+/// capturan para mover la cámara.
+fn cursor() -> Option<POINT> {
+    let mut info = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` tiene el tamaño declarado en cbSize.
+    let ok = unsafe { GetCursorInfo(&mut info) } != 0;
+    (ok && info.flags == CURSOR_SHOWING).then_some(info.ptScreenPos)
+}
+
+/// Colores de acento de Windows, del más claro al más oscuro.
+pub fn accent_palette() -> Option<Vec<u8>> {
+    let key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
+    let value = windows_registry::CURRENT_USER
+        .open(key)
+        .and_then(|key| key.get_value("AccentPalette"));
+    value.ok().map(|v| v.to_vec())
+}
+
+/// Vigila si el cursor está en una zona de la pantalla. Hace falta porque una
+/// ventana que deja pasar los clics no recibe eventos del ratón.
+pub struct CursorWatch {
+    shared: Arc<WatchState>,
+    thread: Thread,
+}
+
+#[derive(Default)]
+struct WatchState {
+    zone: Mutex<Option<Area>>,
+    inside: AtomicBool,
+}
+
+impl CursorWatch {
+    const PERIOD: Duration = Duration::from_millis(50);
+
+    /// `on_change` se llama desde otro hilo cuando el cursor entra o sale.
+    pub fn new(on_change: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+        let shared = Arc::new(WatchState::default());
+        let state = shared.clone();
+        let handle = std::thread::Builder::new()
+            .name("cursor".into())
+            .spawn(move || {
+                loop {
+                    let zone = *state.zone.lock().unwrap_or_else(PoisonError::into_inner);
+                    let inside = zone.is_some_and(|z| cursor().is_some_and(|p| z.contains(p)));
+                    if state.inside.swap(inside, Ordering::Relaxed) != inside {
+                        on_change();
+                    }
+                    if zone.is_some() {
+                        std::thread::sleep(Self::PERIOD);
+                    } else {
+                        // Sin nada que vigilar no gasta CPU.
+                        std::thread::park();
+                    }
+                }
+            })?;
+        Ok(Self {
+            shared,
+            thread: handle.thread().clone(),
+        })
+    }
+
+    pub fn set_zone(&self, zone: Option<Area>) {
+        let mut current = self
+            .shared
+            .zone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *current != zone {
+            *current = zone;
+            self.thread.unpark();
+        }
+    }
+
+    pub fn inside(&self) -> bool {
+        self.shared.inside.load(Ordering::Relaxed)
+    }
 }
 
 /// Monitores conectados; el principal va primero.
@@ -119,6 +214,39 @@ impl Window {
         unsafe { SetWindowPos(self.0, null_mut(), x, y, width, height, flags) };
     }
 
+    /// Quita el borde, la sombra y las esquinas redondeadas que Windows 11 añade por su
+    /// cuenta: el panel ya dibuja los suyos, y escondido no debe quedar rastro.
+    pub fn remove_system_frame(self) {
+        let set = |attribute: i32, value: u32| {
+            // SAFETY: el puntero y el tamaño son los de `value`. Windows 10 no
+            // conoce estos atributos y solo devuelve error.
+            unsafe {
+                DwmSetWindowAttribute(
+                    self.0,
+                    attribute as u32,
+                    (&raw const value).cast(),
+                    size_of::<u32>() as u32,
+                );
+            }
+        };
+        set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND as u32);
+        // Sin esto quedaría la sombra.
+        set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED as u32);
+    }
+
+    /// Vuelve a poner la ventana por encima de las demás si dejó de estarlo:
+    /// Windows u otro programa pueden quitarle ese estado sin avisar.
+    pub fn keep_on_top(self) {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: igual que en `area`.
+        unsafe {
+            if GetWindowLongW(self.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
+                SetWindowPos(self.0, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            }
+        }
+    }
+
     /// Zona útil del monitor que más ocupa, o del más cercano.
     pub fn work_area(self) -> Option<Area> {
         // SAFETY: igual que en `area`.
@@ -162,6 +290,11 @@ impl Dock {
             horizontal: Some(horizontal),
             vertical: Some(vertical),
         }
+    }
+
+    /// Falso si la ventana está suelta.
+    pub fn is_docked(self) -> bool {
+        self != Self::default()
     }
 
     /// Bordes que quedan a menos de `distance` de la ventana, o sobrepasados.

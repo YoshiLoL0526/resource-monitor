@@ -12,17 +12,24 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::collector::{self, Shared};
 use crate::config::{Config, Level, Paths, State, Theme};
-use crate::look::Look;
+use crate::fonts;
+use crate::look::{Accent, Look};
+use crate::metrics::Metrics;
+use crate::peek::{self, Peek};
 use crate::settings::{self, Request, Settings};
 use crate::tray::{self, Action, AppMenu, Tray};
 use crate::widget;
-use crate::win::{Dock, Instance, Signal, Window, beside, mouse_button_down};
+use crate::win::{
+    CursorWatch, Dock, Instance, Signal, Window, accent_palette, beside, mouse_button_down,
+};
 
 const DEFAULT_POSITION: [i32; 2] = [40, 40];
 /// Distancia a un borde, en puntos, a la que se pega el widget al soltarlo.
 const SNAP_DISTANCE: f32 = 32.0;
 /// Cada cuánto se mira si `config.toml` ha cambiado.
 const CONFIG_CHECK: Duration = Duration::from_secs(1);
+/// Segundos que tarda el panel en salir de su borde o esconderse.
+const SLIDE_TIME: f32 = 0.18;
 
 pub struct App {
     metrics: Shared,
@@ -35,6 +42,12 @@ pub struct App {
     /// Órdenes de la bandeja y de otros procesos.
     actions: Receiver<Action>,
     visible: bool,
+    cursor: CursorWatch,
+    peek: Peek,
+    /// Lo último pedido a la ventana.
+    level: Level,
+    passthrough: bool,
+    accent: Option<Accent>,
     icon: Arc<egui::IconData>,
 
     paths: Paths,
@@ -61,11 +74,16 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-fn egui_theme(theme: Theme) -> egui::Theme {
+fn egui_theme(theme: Theme) -> egui::ThemePreference {
     match theme {
-        Theme::Dark => egui::Theme::Dark,
-        Theme::Light => egui::Theme::Light,
+        Theme::System => egui::ThemePreference::System,
+        Theme::Dark => egui::ThemePreference::Dark,
+        Theme::Light => egui::ThemePreference::Light,
     }
+}
+
+fn read_accent() -> Option<Accent> {
+    accent_palette().and_then(|p| Accent::from_palette(&p))
 }
 
 pub fn window_level(level: Level) -> WindowLevel {
@@ -88,6 +106,7 @@ impl App {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let ctx = &cc.egui_ctx;
         ctx.set_theme(egui_theme(config.theme));
+        fonts::install(ctx);
         // El tamaño se cambia en los ajustes; Ctrl y + lo descuadraría.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
@@ -95,6 +114,7 @@ impl App {
             return Err("se esperaba una ventana de Windows".into());
         };
         let window = Window(handle.hwnd.get() as _);
+        window.remove_system_frame();
         window.move_to(match state.position {
             Some([x, y]) => [x.round() as i32, y.round() as i32],
             None => DEFAULT_POSITION,
@@ -117,9 +137,11 @@ impl App {
         };
         // Solo se redibuja cuando hay datos nuevos (o interacción).
         let repaint = ctx.clone();
+        let repaint_peek = ctx.clone();
+        let cursor = CursorWatch::new(move || repaint_peek.request_repaint())?;
         let (metrics, collector) = collector::spawn(&config, move || repaint.request_repaint())?;
 
-        let app = Self {
+        Ok(Self {
             metrics,
             collector,
             window,
@@ -128,6 +150,11 @@ impl App {
             tray,
             actions,
             visible: true,
+            cursor,
+            peek: Peek::default(),
+            level: config.level,
+            passthrough: false,
+            accent: read_accent(),
             icon: Arc::new(egui::IconData {
                 rgba: tray::icon_pixels(),
                 width: tray::ICON,
@@ -146,29 +173,80 @@ impl App {
             dragging: false,
             settings: open_settings.then(Settings::new),
             settings_position: None,
-        };
-        app.apply_click_through(ctx);
-        Ok(app)
+        })
     }
 
-    /// Sin bandeja no habría forma de recuperar el ratón, así que se ignora.
-    fn apply_click_through(&self, ctx: &egui::Context) {
-        let on = self.config.click_through && self.tray.is_some();
-        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::MousePassthrough(on));
+    /// Verdadero si el widget debe esconderse cuando no se usa.
+    fn hides(&self) -> bool {
+        self.config.auto_hide && self.state.dock.is_docked() && !self.dragging
+    }
+
+    /// Decide si el widget está a la vista y devuelve cuánto: de 0 a 1.
+    fn update_peek(&mut self, ctx: &egui::Context, area: egui::Rect, ready: bool) -> f32 {
+        let id = egui::Id::unique("peek");
+        let window = self.window.area().filter(|_| self.hides());
+        let Some(window) = window else {
+            self.cursor.set_zone(None);
+            self.peek = Peek::default();
+            return ctx.animate_bool_with_time(id, true, 0.0);
+        };
+        let inside = self.cursor.inside();
+        // Hasta la primera lectura no se conoce el tamaño definitivo.
+        let wanted = inside || self.settings.is_some() || !ready;
+        if mouse_button_down() {
+            // Con un botón pulsado se está haciendo otra cosa: ni se abre
+            // encima ni se cierra. Se vuelve a mirar al soltarlo.
+            self.peek.update(self.peek.is_open(), Instant::now());
+            if wanted != self.peek.is_open() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        } else if let Some(left) = self.peek.update(wanted, Instant::now()) {
+            ctx.request_repaint_after(left);
+        }
+        let open = self.peek.is_open();
+        self.cursor.set_zone(Some(if open {
+            window
+        } else {
+            let tab = peek::tab(area, self.state.dock, self.config.scale);
+            peek::tab_zone(window, tab, ctx.pixels_per_point())
+        }));
+        let time = if self.config.animations {
+            SLIDE_TIME
+        } else {
+            0.0
+        };
+        ctx.animate_bool_with_time_and_easing(id, open, time, egui::emath::easing::cubic_out)
+    }
+
+    /// Ajusta el nivel de la ventana y si deja pasar los clics.
+    fn sync_window(&mut self, ctx: &egui::Context) {
+        // Escondido al fondo no habría forma de alcanzarlo.
+        let level = if self.hides() {
+            Level::Top
+        } else {
+            self.config.level
+        };
+        if self.level != level {
+            self.level = level;
+            let command = ViewportCommand::WindowLevel(window_level(level));
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, command);
+        } else if level == Level::Top {
+            self.window.keep_on_top();
+        }
+        // Sin bandeja no habría forma de recuperar el ratón, así que se ignora.
+        let click_through = self.config.click_through && self.tray.is_some();
+        let on = click_through || !self.peek.is_open();
+        if self.passthrough != on {
+            self.passthrough = on;
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::MousePassthrough(on));
+        }
     }
 
     fn apply(&mut self, ctx: &egui::Context, new: Config) {
         let old = std::mem::replace(&mut self.config, new);
         let _ = self.collector.send(self.config.clone());
-        if old.level != self.config.level {
-            let level = window_level(self.config.level);
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::WindowLevel(level));
-        }
         if old.theme != self.config.theme {
             ctx.set_theme(egui_theme(self.config.theme));
-        }
-        if old.click_through != self.config.click_through {
-            self.apply_click_through(ctx);
         }
     }
 
@@ -178,6 +256,9 @@ impl App {
             return;
         }
         self.config_checked = Instant::now();
+        if self.config.accent {
+            self.accent = read_accent();
+        }
         let time = modified(&self.paths.config);
         if time.is_some() && time != self.config_time {
             self.config_time = time;
@@ -210,6 +291,11 @@ impl App {
 
     fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.visible = visible;
+        // Que se vea al recuperarlo, aunque después se esconda en su borde.
+        self.peek = Peek::default();
+        if !visible {
+            self.cursor.set_zone(None);
+        }
         self.menu.update(visible, self.state.compact);
         if !visible {
             // Con el widget oculto no se dibuja nada, tampoco los ajustes.
@@ -241,6 +327,42 @@ impl App {
         if self.unsaved {
             self.save();
         }
+    }
+
+    /// Dibuja el panel o, si está escondido, la pestaña. Devuelve su alto.
+    fn draw(&self, ui: &mut Ui, area: egui::Rect, metrics: &Metrics, shown: f32) -> f32 {
+        let mut look = Look::new(&self.config, ui.ctx().theme(), self.accent);
+        if !self.peek.is_open() {
+            // Escondido no se ven: no merece la pena redibujar por ellas.
+            look.transition = 0.0;
+        }
+        let warnings: Vec<&str> = [&self.config_error, &self.warning]
+            .into_iter()
+            .filter_map(|w| w.as_deref())
+            .collect();
+        let dock = if self.dragging {
+            Dock::default()
+        } else {
+            self.state.dock
+        };
+        if shown < 1.0 {
+            let tab = peek::tab(area, dock, look.scale);
+            // Aparece según se va el panel, desde el mismo borde.
+            let offset = peek::hidden_offset(dock, tab.size()) * shown;
+            let transform = egui::emath::TSTransform::from_translation(offset);
+            ui.with_visual_transform(transform, |ui| {
+                let warn = !warnings.is_empty();
+                widget::tab(ui, &look, tab, dock, &self.config, metrics, warn);
+            });
+        }
+        let offset = peek::hidden_offset(dock, area.size()) * (1.0 - shown);
+        let transform = egui::emath::TSTransform::from_translation(offset);
+        ui.with_visual_transform(transform, |ui| {
+            widget::background(ui, &look, area, dock);
+            let compact = self.state.compact;
+            widget::show(ui, &look, &self.config, metrics, &warnings, compact)
+        })
+        .inner
     }
 
     /// Pega el widget a los bordes cercanos cuando el usuario lo suelta.
@@ -429,6 +551,10 @@ impl eframe::App for App {
     /// Se ejecuta también con el widget oculto.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.reload_if_edited(ctx);
+        if let Some(tray) = &mut self.tray {
+            let summary = self.metrics.lock().summary();
+            tray.set_tooltip(summary);
+        }
         // Aquí y no en `ui`, para que el último fotograma ya esté en pantalla.
         if std::mem::take(&mut self.menu_requested) {
             self.menu.popup(self.window);
@@ -455,13 +581,6 @@ impl eframe::App for App {
         // Todo el fondo arrastra la ventana, el doble clic la compacta y el
         // clic derecho abre el menú.
         let area = ui.max_rect();
-        let dock = if self.dragging {
-            Dock::default()
-        } else {
-            self.state.dock
-        };
-        let look = Look::new(&self.config);
-        widget::background(ui, &look, area, dock);
         let id = ui.scope_id().with("background");
         let background = ui.interact(area, id, Sense::click_and_drag());
         if background.drag_started_by(PointerButton::Primary) {
@@ -477,16 +596,13 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
-        let warnings: Vec<&str> = [&self.config_error, &self.warning]
-            .into_iter()
-            .filter_map(|w| w.as_deref())
-            .collect();
-        let compact = self.state.compact;
-        let height = widget::show(ui, &look, &self.config, &metrics, &warnings, compact);
+        let shown = self.update_peek(&ctx, area, metrics.ready);
+        self.sync_window(&ctx);
+        let height = self.draw(ui, area, &metrics, shown);
         // Hasta la primera lectura no se sabe el alto definitivo.
         let size = metrics
             .ready
-            .then(|| vec2(widget::width(compact, look.scale), height));
+            .then(|| vec2(widget::width(self.state.compact, self.config.scale), height));
         self.arrange(&ctx, size);
 
         self.settings_window(&ctx);

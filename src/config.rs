@@ -27,8 +27,14 @@ interval_ms = 1000
 # Opacidad del fondo (de 0.1 a 1.0).
 opacity = 0.85
 
-# "dark" (oscuro) o "light" (claro).
-theme = "dark"
+# "system" = como Windows, "dark" (oscuro) o "light" (claro).
+theme = "system"
+
+# true = CPU, RAM y GPU con el color de acento de Windows en vez de uno propio.
+accent = false
+
+# Transiciones suaves en las barras.
+animations = true
 
 # Tamaño del widget (de 0.5 a 3.0).
 scale = 1.0
@@ -38,6 +44,10 @@ level = "top"
 
 # true = los clics atraviesan el widget. Se desactiva aquí o desde la bandeja.
 click_through = false
+
+# true = pegado a un borde, se esconde y solo deja una pestaña; se muestra al
+# llevar el cursor hasta ella. Mientras está pegado, siempre queda por encima.
+auto_hide = false
 
 [alerts]
 # Colorea en rojo los valores que alcanzan estos límites.
@@ -106,6 +116,7 @@ impl Level {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
+    System,
     Dark,
     Light,
 }
@@ -113,6 +124,7 @@ pub enum Theme {
 impl Theme {
     fn key(self) -> &'static str {
         match self {
+            Self::System => "system",
             Self::Dark => "dark",
             Self::Light => "light",
         }
@@ -170,9 +182,12 @@ pub struct Config {
     pub interval_ms: u64,
     pub opacity: f32,
     pub theme: Theme,
+    pub accent: bool,
+    pub animations: bool,
     pub scale: f32,
     pub level: Level,
     pub click_through: bool,
+    pub auto_hide: bool,
     pub alerts: AlertsConfig,
     pub cpu: CpuConfig,
     pub network: NetworkConfig,
@@ -187,7 +202,10 @@ impl Default for Config {
             opacity: 0.85,
             level: Level::Top,
             click_through: false,
-            theme: Theme::Dark,
+            auto_hide: false,
+            theme: Theme::System,
+            accent: false,
+            animations: true,
             scale: 1.0,
             alerts: AlertsConfig::default(),
             cpu: CpuConfig::default(),
@@ -277,8 +295,17 @@ impl Config {
         if old.click_through != self.click_through {
             set(root, "click_through", self.click_through);
         }
+        if old.auto_hide != self.auto_hide {
+            set(root, "auto_hide", self.auto_hide);
+        }
         if old.theme != self.theme {
             set(root, "theme", self.theme.key());
+        }
+        if old.accent != self.accent {
+            set(root, "accent", self.accent);
+        }
+        if old.animations != self.animations {
+            set(root, "animations", self.animations);
         }
         if old.scale != self.scale {
             set(root, "scale", two_decimals(self.scale));
@@ -461,6 +488,9 @@ mod tests {
         c.level = Level::Bottom;
         c.network.interface = "Wi-Fi".into();
         c.theme = Theme::Light;
+        c.auto_hide = true;
+        c.accent = true;
+        c.animations = false;
         c.scale = 1.25;
         c.alerts.usage = 75;
         c.cpu.temperature_server = String::new();

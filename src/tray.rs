@@ -74,9 +74,21 @@ impl AppMenu {
 }
 
 /// El icono desaparece al soltar este valor.
-pub struct Tray(#[allow(dead_code)] TrayIcon);
+pub struct Tray {
+    icon: TrayIcon,
+    tooltip: String,
+}
 
 impl Tray {
+    /// Texto que sale al pasar el ratón por el icono.
+    pub fn set_tooltip(&mut self, text: String) {
+        if self.tooltip != text {
+            // Si falla, se queda el texto anterior.
+            let _ = self.icon.set_tooltip(Some(&text));
+            self.tooltip = text;
+        }
+    }
+
     /// Debe crearse en el hilo de la ventana.
     pub fn new(
         ctx: &egui::Context,
@@ -101,7 +113,10 @@ impl Tray {
                 ctx.request_repaint();
             }
         }));
-        Ok(Self(icon))
+        Ok(Self {
+            icon,
+            tooltip: String::new(),
+        })
     }
 }
 

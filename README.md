@@ -2,7 +2,7 @@
 
 Widget de escritorio para Windows que muestra el uso de CPU, RAM, GPU, red y disco en tiempo real. Escrito en Rust.
 
-![El widget en tema oscuro, en tema claro y en modo compacto](docs/widget.png)
+![El widget en tema oscuro, en tema claro, en modo compacto y escondido como pestaña](docs/widget.png)
 
 ## Características
 
@@ -10,9 +10,10 @@ Widget de escritorio para Windows que muestra el uso de CPU, RAM, GPU, red y dis
 - **GPU NVIDIA** con temperatura, consumo y ventilador. En AMD e Intel, uso y memoria.
 - **Modo compacto** con doble clic.
 - **Se pega** a los bordes y esquinas de la pantalla, y se queda anclado al cambiar de tamaño.
+- **Se esconde en el borde**, si quieres: solo queda una pestaña con el nivel de CPU, RAM y GPU, y el widget aparece al llevar el cursor hasta ella.
 - **Alertas** en rojo al superar los límites de uso o temperatura.
-- **Personalizable:** métricas y su orden, tema, tamaño, opacidad, intervalo, adaptador de red y unidades.
-- **Icono en la bandeja**, inicio con Windows y opción de dejar pasar los clics, útil mientras juegas.
+- **Personalizable:** métricas y su orden, tema (también el del sistema), color de acento de Windows, animaciones, tamaño, opacidad, intervalo, adaptador de red y unidades.
+- **Icono en la bandeja** con un resumen al pasar el ratón, inicio con Windows y opción de dejar pasar los clics, útil mientras juegas.
 
 ## Instalación
 
@@ -30,6 +31,14 @@ El instalador no está firmado, así que Windows puede mostrar un aviso de Smart
 | Doble clic | Cambia entre modo normal y compacto |
 | Clic derecho | Abre el menú |
 | Clic en el icono de la bandeja | Muestra u oculta el widget |
+
+### Esconderlo en el borde
+
+Actívalo en **Configuración → Esconder al pegarlo a un borde** y pega el widget a una esquina o a un lado. Está pensado para jugar:
+
+- Escondido, los clics lo atraviesan y siempre queda por encima de las demás ventanas.
+- No se abre al pasar de largo, con un botón del ratón pulsado ni si el juego oculta el cursor.
+- En pantalla completa exclusiva Windows no deja dibujar encima: usa el modo ventana sin bordes.
 
 ### Temperatura de la CPU
 
@@ -65,6 +74,8 @@ El resultado queda en `target\installer`.
 |---|---|
 | `src/collector/` | Lectura de datos en un hilo propio, con un módulo por fuente |
 | `src/widget.rs`, `src/look.rs` | Dibujo del widget, colores y escala |
+| `src/peek.rs` | Esconder el widget en su borde |
+| `src/fonts.rs` | Letra de Windows |
 | `src/app.rs` | Ventana, bandeja, ajustes y recarga de la configuración |
 | `src/settings.rs` | Ventana de ajustes |
 | `src/config.rs` | `config.toml` y estado guardado |

@@ -1,11 +1,12 @@
 //! Dibujo del widget: panel vertical translúcido con las métricas elegidas.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke,
-    Ui, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Id, Mesh, Pos2, Rect, RichText, Sense, Shape,
+    Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
 use crate::config::{Config, Metric, State};
+use crate::fonts;
 use crate::look::Look;
 use crate::metrics::{Cpu, Disk, Drive, Gpu, HISTORY_LEN, History, Metrics, Network, Ram, percent};
 use crate::win::{Dock, Horizontal, Vertical};
@@ -75,8 +76,65 @@ pub fn show(
 /// Fondo del panel. Las esquinas que tocan un borde de la pantalla son rectas,
 /// para que el widget parezca acoplado.
 pub fn background(ui: &Ui, look: &Look, area: Rect, dock: Dock) {
+    let radius = corner_radius(dock);
+    // El relleno llega hasta el final: si no, el borde dejaría ver lo de detrás.
+    ui.painter().rect_filled(area, radius, look.background);
+    let border = Stroke::new(1.0, look.border);
     ui.painter()
-        .rect_filled(area, corner_radius(dock), look.background);
+        .rect_stroke(area, radius, border, StrokeKind::Inside);
+}
+
+/// Pestaña que queda a la vista con el widget escondido: una barrita por cada
+/// porcentaje, para ver la carga de reojo.
+pub fn tab(ui: &Ui, look: &Look, area: Rect, dock: Dock, config: &Config, m: &Metrics, warn: bool) {
+    background(ui, look, area, dock);
+    let k = look.scale;
+    let vertical = area.height() > area.width();
+    let bars: Vec<(f32, Color32)> = config
+        .metrics
+        .iter()
+        .filter_map(|metric| match metric {
+            Metric::Cpu => m.cpu.as_ref().map(|c| (c.percent, look.cpu)),
+            Metric::Ram => m.ram.as_ref().map(|r| (percent(r.used, r.total), look.ram)),
+            Metric::Gpu => m.gpu.as_ref().map(|g| (g.percent, look.gpu)),
+            Metric::Network | Metric::Disk => None,
+        })
+        .collect();
+    let inner = if vertical {
+        area.shrink2(vec2(3.0, 7.0) * k)
+    } else {
+        area.shrink2(vec2(7.0, 3.0) * k)
+    };
+    let radius = CornerRadius::same((1.5 * k).round() as u8);
+    if warn || bars.is_empty() {
+        let color = if warn { look.warning } else { look.dim };
+        ui.painter().rect_filled(inner, radius, color);
+        return;
+    }
+    let count = bars.len() as f32;
+    let gap = 4.0 * k;
+    let length = if vertical {
+        inner.height()
+    } else {
+        inner.width()
+    };
+    let step = (length + gap) / count;
+    for (i, (value, color)) in bars.into_iter().enumerate() {
+        let start = i as f32 * step;
+        let part = (value / 100.0).clamp(0.0, 1.0);
+        let (track, filled) = if vertical {
+            let size = vec2(inner.width(), step - gap);
+            let track = Rect::from_min_size(inner.min + vec2(0.0, start), size);
+            (track, track.with_min_y(track.bottom() - size.y * part))
+        } else {
+            let size = vec2(step - gap, inner.height());
+            let track = Rect::from_min_size(inner.min + vec2(start, 0.0), size);
+            (track, track.with_max_x(track.left() + size.x * part))
+        };
+        ui.painter().rect_filled(track, radius, look.track);
+        ui.painter()
+            .rect_filled(filled, radius, look.usage(value, color));
+    }
 }
 
 fn corner_radius(dock: Dock) -> CornerRadius {
@@ -169,7 +227,7 @@ fn percent_row(
         pos2(rect.left() + ROW_LABEL * k, rect.center().y - half),
         pos2(rect.right() - right * k, rect.center().y + half),
     );
-    bar(ui, look, track, value, look.usage(value, color));
+    bar(ui, look, name, track, value, look.usage(value, color));
 
     let align = Align2::RIGHT_CENTER;
     let color = look.usage(value, look.text);
@@ -182,7 +240,14 @@ fn percent_row(
     }
 }
 
-fn bar(ui: &Ui, look: &Look, track: Rect, percent: f32, color: Color32) {
+/// Lleva una barra a su valor poco a poco. `id` la distingue de las demás.
+fn animated(ui: &Ui, look: &Look, id: impl std::hash::Hash + std::fmt::Debug, value: f32) -> f32 {
+    ui.ctx()
+        .animate_value_with_time(Id::unique(("bar", id)), value, look.transition)
+}
+
+fn bar(ui: &Ui, look: &Look, name: &str, track: Rect, percent: f32, color: Color32) {
+    let percent = animated(ui, look, name, percent);
     let radius = CornerRadius::same((3.0 * look.scale).round() as u8);
     let filled = track.width() * (percent / 100.0).clamp(0.0, 1.0);
     ui.painter().rect_filled(track, radius, look.track);
@@ -252,46 +317,32 @@ fn section(ui: &mut Ui, look: &Look, metric: Metric, m: &Metrics, first: &mut bo
 }
 
 fn cpu_section(ui: &mut Ui, look: &Look, cpu: &Cpu) {
-    let value = header(ui, look, "CPU", Some(cpu.percent));
-    if let Some(t) = cpu.temperature {
-        // La CPU no tiene línea de detalle: va junto al porcentaje.
-        let pos = pos2(value.left() - 8.0 * look.scale, value.center().y);
-        let color = look.temperature(t, look.dim);
-        let label = format!("{t:.0} °C");
-        text(ui, look, pos, Align2::RIGHT_CENTER, 12.0, &label, color);
-    }
+    header(ui, look, "CPU", Some(cpu.percent), cpu.temperature);
     chart(ui, look, &[(&cpu.history, look.cpu)], 100.0);
     core_bars(ui, look, &cpu.cores);
 }
 
 fn ram_section(ui: &mut Ui, look: &Look, ram: &Ram) {
-    header(ui, look, "RAM", Some(percent(ram.used, ram.total)));
+    header(ui, look, "RAM", Some(percent(ram.used, ram.total)), None);
     chart(ui, look, &[(&ram.history, look.ram)], 100.0);
     detail(ui, look, &[(memory(ram.used, ram.total), look.dim)]);
 }
 
 fn gpu_section(ui: &mut Ui, look: &Look, gpu: &Gpu) {
-    header(ui, look, "GPU", Some(gpu.percent));
+    header(ui, look, "GPU", Some(gpu.percent), gpu.temperature);
     chart(ui, look, &[(&gpu.history, look.gpu)], 100.0);
     let mut parts = vec![(memory(gpu.vram_used, gpu.vram_total), look.dim)];
-    if let Some(t) = gpu.temperature {
-        parts.push((format!("{t:.0} °C"), look.temperature(t, look.dim)));
-    }
     if let Some(w) = gpu.watts {
         parts.push((format!("{w:.0} W"), look.dim));
     }
-    detail(ui, look, &parts);
     if let Some(fan) = gpu.fan_percent {
-        let parts = [
-            ("Ventilador".into(), look.dim),
-            (format!("{fan} %"), look.dim),
-        ];
-        detail(ui, look, &parts);
+        parts.push((format!("Vent. {fan} %"), look.dim));
     }
+    detail(ui, look, &parts);
 }
 
 fn network_section(ui: &mut Ui, look: &Look, net: &Network) {
-    header(ui, look, "Red", None);
+    header(ui, look, "Red", None, None);
     let series = [
         (&net.down_history, look.input),
         (&net.up_history, look.output),
@@ -310,7 +361,7 @@ fn network_section(ui: &mut Ui, look: &Look, net: &Network) {
 }
 
 fn disk_section(ui: &mut Ui, look: &Look, disk: &Disk) {
-    header(ui, look, "Disco", None);
+    header(ui, look, "Disco", None, None);
     let series = [
         (&disk.read_history, look.input),
         (&disk.write_history, look.output),
@@ -330,7 +381,7 @@ fn disk_section(ui: &mut Ui, look: &Look, disk: &Disk) {
 fn drive_row(ui: &mut Ui, look: &Look, drive: &Drive) {
     let k = look.scale;
     let used = percent(drive.total.saturating_sub(drive.free), drive.total);
-    let free = format!("{:.0} GB libres", gib(drive.free));
+    let free = format!("{} libres", capacity(drive.free));
     let color = look.usage(used, look.dim);
     let rect = detail(ui, look, &[(drive.name.clone(), look.dim), (free, color)]);
     let half = 3.0 * k;
@@ -338,11 +389,21 @@ fn drive_row(ui: &mut Ui, look: &Look, drive: &Drive) {
         pos2(rect.left() + 24.0 * k, rect.center().y - half),
         pos2(rect.right() - 88.0 * k, rect.center().y + half),
     );
-    bar(ui, look, track, used, color);
+    bar(ui, look, &drive.name, track, used, color);
 }
 
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
+}
+
+/// Espacio de un disco, sin más cifras de las que hacen falta.
+fn capacity(bytes: u64) -> String {
+    let gb = gib(bytes);
+    if gb < 999.5 {
+        format!("{gb:.0} GB")
+    } else {
+        format!("{:.1} TB", gb / 1024.0)
+    }
 }
 
 fn memory(used: u64, total: u64) -> String {
@@ -364,19 +425,27 @@ fn rate_scale(a: &History, b: &History) -> f32 {
     a.max().max(b.max()).max(MIN_RATE_SCALE)
 }
 
-/// Título y, a la derecha, el porcentaje. Devuelve el hueco que ocupa este.
-fn header(ui: &mut Ui, look: &Look, name: &str, value: Option<f32>) -> Rect {
+/// Título y, a la derecha, la temperatura y el porcentaje.
+fn header(ui: &mut Ui, look: &Look, name: &str, value: Option<f32>, temperature: Option<f32>) {
     let size = vec2(ui.available_width(), 20.0 * look.scale);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let pos = rect.left_center();
-    text(ui, look, pos, Align2::LEFT_CENTER, 13.0, name, look.text);
+    let font = FontId::new(13.0 * look.scale, fonts::title());
+    ui.painter()
+        .text(pos, Align2::LEFT_CENTER, name, font, look.text);
     let Some(value) = value else {
-        return rect.with_min_x(rect.right());
+        return;
     };
     let color = look.usage(value, look.text);
     let label = format!("{value:.0} %");
     let pos = rect.right_center();
-    text(ui, look, pos, Align2::RIGHT_CENTER, 20.0, &label, color)
+    let value = text(ui, look, pos, Align2::RIGHT_CENTER, 20.0, &label, color);
+    if let Some(t) = temperature {
+        let pos = pos2(value.left() - 8.0 * look.scale, value.center().y);
+        let color = look.temperature(t, look.dim);
+        let label = format!("{t:.0} °C");
+        text(ui, look, pos, Align2::RIGHT_CENTER, 12.0, &label, color);
+    }
 }
 
 /// Línea de textos repartidos: el primero a la izquierda y el último a la derecha.
@@ -422,7 +491,8 @@ fn chart(ui: &mut Ui, look: &Look, series: &[(&History, Color32)], scale: f32) {
         Sense::hover(),
     );
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(4), look.track);
+    // Solo la línea de base: una caja de fondo pesa más que los datos.
+    painter.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, look.track));
 
     for (history, color) in series {
         let points = chart_points(history, rect, scale);
@@ -457,6 +527,7 @@ fn core_bars(ui: &mut Ui, look: &Look, cores: &[f32]) {
     for (i, usage) in cores.iter().enumerate() {
         let left = rect.left() + i as f32 * (width + gap);
         let track = Rect::from_min_size(pos2(left, rect.top()), vec2(width, rect.height()));
+        let usage = animated(ui, look, i, *usage);
         let top = rect.bottom() - usage.clamp(0.0, 100.0) / 100.0 * rect.height();
         ui.painter()
             .rect_filled(track, CornerRadius::same(2), look.track);
@@ -534,8 +605,9 @@ mod tests {
             scale,
             ..Config::default()
         };
-        let look = Look::new(&config);
+        let look = Look::new(&config, egui::Theme::Dark, None);
         let ctx = egui::Context::default();
+        fonts::install(&ctx);
         let input = || egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -603,6 +675,13 @@ mod tests {
         let radius = corner_radius(Dock::corner(Horizontal::Right, Vertical::Bottom));
         assert_eq!([radius.nw, radius.ne, radius.sw, radius.se], [12, 0, 0, 0]);
         assert_eq!(corner_radius(Dock::default()), CornerRadius::same(RADIUS));
+    }
+
+    #[test]
+    fn big_disks_are_shown_in_terabytes() {
+        let gb = 1u64 << 30;
+        assert_eq!(capacity(350 * gb), "350 GB");
+        assert_eq!(capacity(1863 * gb), "1.8 TB");
     }
 
     #[test]

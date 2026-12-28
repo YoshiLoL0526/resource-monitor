@@ -42,6 +42,24 @@ pub struct Metrics {
     pub disk: Option<Disk>,
 }
 
+impl Metrics {
+    /// Resumen de una línea por porcentaje, para la bandeja.
+    pub fn summary(&self) -> String {
+        let values = [
+            ("CPU", self.cpu.as_ref().map(|c| c.percent)),
+            ("RAM", self.ram.as_ref().map(|r| percent(r.used, r.total))),
+            ("GPU", self.gpu.as_ref().map(|g| g.percent)),
+        ];
+        let mut text = String::from("Resource Monitor");
+        for (name, value) in values {
+            if let Some(value) = value {
+                text += &format!("\n{name} {value:.0} %");
+            }
+        }
+        text
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Cpu {
     pub percent: f32,
@@ -115,6 +133,18 @@ mod tests {
         assert_eq!(h.len(), HISTORY_LEN);
         assert_eq!(h.iter().next(), Some(5.0));
         assert_eq!(h.max(), (HISTORY_LEN + 4) as f32);
+    }
+
+    #[test]
+    fn summary_skips_missing_sources() {
+        let metrics = Metrics {
+            cpu: Some(Cpu {
+                percent: 41.4,
+                ..Cpu::default()
+            }),
+            ..Metrics::default()
+        };
+        assert_eq!(metrics.summary(), "Resource Monitor\nCPU 41 %");
     }
 
     #[test]

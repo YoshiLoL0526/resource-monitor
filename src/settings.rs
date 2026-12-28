@@ -8,7 +8,7 @@ use crate::collector::{disk, network};
 use crate::config::{Config, Level, Metric, Theme};
 use crate::win::{Area, Dock, Horizontal, Monitor, Vertical, monitors};
 
-pub const SIZE: [f32; 2] = [380.0, 690.0];
+pub const SIZE: [f32; 2] = [380.0, 740.0];
 
 /// Lo que se pide a `app` además de los cambios en la configuración.
 pub enum Request {
@@ -108,9 +108,15 @@ impl Settings {
 
                 ui.label("Tema");
                 ui.horizontal(|ui| {
+                    ui.selectable_value(&mut config.theme, Theme::System, "Sistema");
                     ui.selectable_value(&mut config.theme, Theme::Dark, "Oscuro");
                     ui.selectable_value(&mut config.theme, Theme::Light, "Claro");
                 });
+                ui.end_row();
+
+                ui.checkbox(&mut config.animations, "Animaciones");
+                ui.checkbox(&mut config.accent, "Color de Windows")
+                    .on_hover_text("CPU, RAM y GPU con el color de acento del sistema");
                 ui.end_row();
 
                 ui.label("Tamaño");
@@ -178,6 +184,12 @@ impl Settings {
                 });
                 ui.end_row();
             });
+
+        ui.checkbox(&mut config.auto_hide, "Esconder al pegarlo a un borde")
+            .on_hover_text(
+                "Solo queda una pestaña: lleva el cursor hasta ella para ver el widget. \
+                 Mientras esta ventana esté abierta no se esconde.",
+            );
 
         ui.add_enabled(
             has_tray,
@@ -441,6 +453,8 @@ mod tests {
         assert_eq!(c.metrics.last(), Some(&Metric::Ram));
         click(&ctx, s, c, "Dejar pasar los clics");
         assert!(c.click_through);
+        click(&ctx, s, c, "Esconder al pegarlo a un borde");
+        assert!(c.auto_hide);
         click(&ctx, s, c, "Claro");
         assert_eq!(c.theme, Theme::Light);
         click(&ctx, s, c, "Alertas");
