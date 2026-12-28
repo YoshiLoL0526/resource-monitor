@@ -5,12 +5,15 @@ use eframe::egui::{
     Ui, pos2, vec2,
 };
 
-use crate::config::{Config, Metric};
+use crate::config::{Config, Metric, State};
 use crate::metrics::{Cpu, Disk, Gpu, HISTORY_LEN, History, Metrics, Network, Ram, percent};
+use crate::win::{Dock, Horizontal, Vertical};
 
-pub const WIDTH: f32 = 240.0;
+const WIDTH: f32 = 240.0;
+const COMPACT_WIDTH: f32 = 184.0;
 /// Alto provisional: se ajusta al contenido con la primera lectura.
-pub const INITIAL_HEIGHT: f32 = 520.0;
+const INITIAL_HEIGHT: f32 = 520.0;
+const RADIUS: u8 = 12;
 
 const TRACK: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 const TEXT: Color32 = Color32::from_rgb(235, 238, 245);
@@ -25,18 +28,44 @@ const OUT_COLOR: Color32 = Color32::from_rgb(255, 165, 95);
 /// Escala mínima de las gráficas de velocidad, para que el ruido no las llene.
 const MIN_RATE_SCALE: f32 = 100.0 * 1024.0;
 
-/// Dibuja el panel completo y devuelve el alto que necesita.
-pub fn show(ui: &mut Ui, config: &Config, metrics: &Metrics, warnings: &[&str]) -> f32 {
-    let content = egui::Frame::new().inner_margin(14).show(ui, |ui| {
+pub fn width(compact: bool) -> f32 {
+    if compact { COMPACT_WIDTH } else { WIDTH }
+}
+
+/// Tamaño con el que se abre la ventana: el de la última vez.
+pub fn initial_size(state: &State) -> [f32; 2] {
+    let height = state.height.unwrap_or(INITIAL_HEIGHT);
+    [width(state.compact), height.clamp(20.0, 2000.0)]
+}
+
+/// Dibuja el panel y devuelve el alto que necesita.
+pub fn show(
+    ui: &mut Ui,
+    config: &Config,
+    metrics: &Metrics,
+    warnings: &[&str],
+    compact: bool,
+) -> f32 {
+    let margin = if compact { 10 } else { 14 };
+    let content = egui::Frame::new().inner_margin(margin).show(ui, |ui| {
         // Un texto seleccionable robaría el arrastre de la ventana.
         ui.style_mut().interaction.selectable_labels = false;
-        ui.spacing_mut().item_spacing.y = 6.0;
-        for warning in warnings {
-            ui.label(RichText::new(*warning).size(12.0).color(WARNING));
+        ui.spacing_mut().item_spacing.y = if compact { 4.0 } else { 6.0 };
+        let small = |text: &str, color| RichText::new(text).size(12.0).color(color);
+        if compact && !warnings.is_empty() {
+            ui.label(small("Hay un aviso: expande", WARNING));
+        } else {
+            for warning in warnings {
+                ui.label(small(warning, WARNING));
+            }
         }
         let mut first = true;
         for metric in &config.metrics {
-            section(ui, *metric, metrics, &mut first);
+            if compact {
+                first &= !compact_row(ui, *metric, metrics);
+            } else {
+                section(ui, *metric, metrics, &mut first);
+            }
         }
         if first {
             let text = if metrics.ready {
@@ -44,19 +73,105 @@ pub fn show(ui: &mut Ui, config: &Config, metrics: &Metrics, warnings: &[&str]) 
             } else {
                 "Leyendo datos…"
             };
-            ui.label(RichText::new(text).size(12.0).color(TEXT_DIM));
+            ui.label(small(text, TEXT_DIM));
         }
     });
     content.response.rect.height().ceil()
 }
 
-pub fn background(ui: &Ui, area: Rect, opacity: f32) {
+/// Fondo del panel. Las esquinas que tocan un borde de la pantalla son rectas,
+/// para que el widget parezca acoplado.
+pub fn background(ui: &Ui, area: Rect, opacity: f32, dock: Dock) {
     let alpha = (opacity * 255.0) as u8;
     ui.painter().rect_filled(
         area,
-        CornerRadius::same(12),
+        corner_radius(dock),
         Color32::from_rgba_unmultiplied(14, 16, 21, alpha),
     );
+}
+
+fn corner_radius(dock: Dock) -> CornerRadius {
+    let radius = |x, y| {
+        if dock.horizontal == Some(x) || dock.vertical == Some(y) {
+            0
+        } else {
+            RADIUS
+        }
+    };
+    CornerRadius {
+        nw: radius(Horizontal::Left, Vertical::Top),
+        ne: radius(Horizontal::Right, Vertical::Top),
+        sw: radius(Horizontal::Left, Vertical::Bottom),
+        se: radius(Horizontal::Right, Vertical::Bottom),
+    }
+}
+
+/// Una métrica en una sola línea. Falso si su fuente no está disponible.
+fn compact_row(ui: &mut Ui, metric: Metric, m: &Metrics) -> bool {
+    let row = match metric {
+        Metric::Cpu => m
+            .cpu
+            .as_ref()
+            .map(|cpu| percent_row(ui, "CPU", cpu.percent, CPU_COLOR)),
+        Metric::Ram => m
+            .ram
+            .as_ref()
+            .map(|ram| percent_row(ui, "RAM", percent(ram.used, ram.total), RAM_COLOR)),
+        Metric::Gpu => m
+            .gpu
+            .as_ref()
+            .map(|gpu| percent_row(ui, "GPU", gpu.percent, GPU_COLOR)),
+        Metric::Network => m
+            .network
+            .as_ref()
+            .map(|net| rate_row(ui, "Red", net.down, net.up)),
+        Metric::Disk => m
+            .disk
+            .as_ref()
+            .map(|disk| rate_row(ui, "Disco", disk.read, disk.write)),
+    };
+    row.is_some()
+}
+
+const ROW_LABEL: f32 = 36.0;
+
+fn row(ui: &mut Ui, name: &str) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+    row_text(ui, rect.left_center(), Align2::LEFT_CENTER, name, TEXT_DIM);
+    rect
+}
+
+fn row_text(ui: &Ui, pos: Pos2, align: Align2, text: &str, color: Color32) {
+    ui.painter()
+        .text(pos, align, text, FontId::proportional(12.0), color);
+}
+
+fn percent_row(ui: &mut Ui, name: &str, value: f32, color: Color32) {
+    let rect = row(ui, name);
+    let track = Rect::from_min_max(
+        pos2(rect.left() + ROW_LABEL, rect.center().y - 3.0),
+        pos2(rect.right() - 42.0, rect.center().y + 3.0),
+    );
+    let filled = track.width() * (value / 100.0).clamp(0.0, 1.0);
+    let radius = CornerRadius::same(3);
+    ui.painter().rect_filled(track, radius, TRACK);
+    ui.painter()
+        .rect_filled(track.with_max_x(track.left() + filled), radius, color);
+    let text = format!("{value:.0} %");
+    row_text(ui, rect.right_center(), Align2::RIGHT_CENTER, &text, TEXT);
+}
+
+/// Entrada (bajada o lectura) y salida (subida o escritura), con los mismos
+/// colores que en las gráficas.
+fn rate_row(ui: &mut Ui, name: &str, input: f32, output: f32) {
+    let rect = row(ui, name);
+    let middle = pos2(
+        (rect.left() + ROW_LABEL + rect.right()) / 2.0,
+        rect.center().y,
+    );
+    let align = Align2::RIGHT_CENTER;
+    row_text(ui, middle, align, &speed(input), IN_COLOR);
+    row_text(ui, rect.right_center(), align, &speed(output), OUT_COLOR);
 }
 
 /// Dibuja una métrica, o nada si su fuente no está disponible.
@@ -332,6 +447,13 @@ mod tests {
         assert!((p[1].x - rect.right()).abs() < 0.01);
         assert_eq!(p[0].y, rect.bottom());
         assert_eq!(p[1].y, rect.top(), "se recorta a la escala");
+    }
+
+    #[test]
+    fn docked_corners_are_square() {
+        let radius = corner_radius(Dock::corner(Horizontal::Right, Vertical::Bottom));
+        assert_eq!([radius.nw, radius.ne, radius.sw, radius.se], [12, 0, 0, 0]);
+        assert_eq!(corner_radius(Dock::default()), CornerRadius::same(RADIUS));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use config::{Config, Paths};
+use config::{Config, Paths, State};
 use win::{Instance, Signal};
 
 fn main() -> eframe::Result {
@@ -32,13 +32,14 @@ fn main() -> eframe::Result {
         return Ok(());
     };
     let (config, config_error) = Config::load(&paths.config);
+    let state = State::load(&paths.state);
     // `--settings` abre también la ventana de ajustes.
     let open_settings = has_arg("--settings");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Resource Monitor")
-            .with_inner_size([widget::WIDTH, widget::INITIAL_HEIGHT])
+            .with_inner_size(widget::initial_size(&state))
             .with_decorations(false)
             .with_transparent(true)
             .with_has_shadow(false)
@@ -56,6 +57,7 @@ fn main() -> eframe::Result {
                 cc,
                 instance,
                 paths,
+                state,
                 config,
                 config_error,
                 open_settings,

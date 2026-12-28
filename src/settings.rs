@@ -6,13 +6,13 @@ use eframe::egui::{self, Color32, ComboBox, Slider, SliderClamping, Ui, vec2};
 use crate::autostart;
 use crate::collector::{disk, network};
 use crate::config::{Config, Level, Metric};
-use crate::win::{Area, Corner, Monitor, monitors};
+use crate::win::{Area, Dock, Horizontal, Monitor, Vertical, monitors};
 
-pub const SIZE: [f32; 2] = [380.0, 530.0];
+pub const SIZE: [f32; 2] = [380.0, 555.0];
 
 /// Lo que se pide a `app` además de los cambios en la configuración.
 pub enum Request {
-    Place(Area, Corner),
+    Place(Area, Dock),
     OpenFile,
     Reset,
 }
@@ -151,7 +151,8 @@ impl Settings {
         }
 
         ui.add_space(6.0);
-        ui.heading("Colocar en una esquina");
+        ui.heading("Pegar a una esquina");
+        ui.label("También se pega al soltarlo cerca de un borde.");
         if self.monitors.len() > 1 {
             ComboBox::from_id_salt("monitor")
                 .selected_text(monitor_name(&self.monitors, self.monitor))
@@ -163,17 +164,28 @@ impl Settings {
         }
         if let Some(monitor) = self.monitors.get(self.monitor) {
             egui::Grid::new("corners").num_columns(2).show(ui, |ui| {
-                let mut corner = |ui: &mut Ui, name: &str, corner| {
+                let mut corner = |ui: &mut Ui, name: &str, x, y| {
                     let button = egui::Button::new(name).min_size(vec2(150.0, 0.0));
+                    let dock = Dock::corner(x, y);
                     if ui.add(button).clicked() {
-                        request = Some(Request::Place(monitor.work, corner));
+                        request = Some(Request::Place(monitor.work, dock));
                     }
                 };
-                corner(ui, "Arriba a la izquierda", Corner::TopLeft);
-                corner(ui, "Arriba a la derecha", Corner::TopRight);
+                corner(ui, "Arriba a la izquierda", Horizontal::Left, Vertical::Top);
+                corner(ui, "Arriba a la derecha", Horizontal::Right, Vertical::Top);
                 ui.end_row();
-                corner(ui, "Abajo a la izquierda", Corner::BottomLeft);
-                corner(ui, "Abajo a la derecha", Corner::BottomRight);
+                corner(
+                    ui,
+                    "Abajo a la izquierda",
+                    Horizontal::Left,
+                    Vertical::Bottom,
+                );
+                corner(
+                    ui,
+                    "Abajo a la derecha",
+                    Horizontal::Right,
+                    Vertical::Bottom,
+                );
                 ui.end_row();
             });
         }
@@ -370,7 +382,8 @@ mod tests {
         let work = s.monitors[0].work;
         assert!(matches!(
             click(&ctx, s, c, "Abajo a la derecha"),
-            Some(Request::Place(area, Corner::BottomRight)) if area == work
+            Some(Request::Place(area, dock))
+                if area == work && dock == Dock::corner(Horizontal::Right, Vertical::Bottom)
         ));
         assert!(matches!(
             click(&ctx, s, c, "Abrir config.toml"),

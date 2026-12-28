@@ -13,11 +13,13 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::collector::{self, Shared};
 use crate::config::{Config, Level, Paths, State};
 use crate::settings::{self, Request, Settings};
-use crate::tray::{self, Action, Tray};
+use crate::tray::{self, Action, AppMenu, Tray};
 use crate::widget;
-use crate::win::{Area, Corner, Instance, Signal, Window, beside, corner_position, work_area_of};
+use crate::win::{Dock, Instance, Signal, Window, beside, mouse_button_down};
 
 const DEFAULT_POSITION: [i32; 2] = [40, 40];
+/// Distancia a un borde, en puntos, a la que se pega el widget al soltarlo.
+const SNAP_DISTANCE: f32 = 32.0;
 /// Cada cuánto se mira si `config.toml` ha cambiado.
 const CONFIG_CHECK: Duration = Duration::from_secs(1);
 
@@ -25,6 +27,9 @@ pub struct App {
     metrics: Shared,
     collector: Sender<Config>,
     window: Window,
+    menu: AppMenu,
+    /// Se pidió el menú con el clic derecho.
+    menu_requested: bool,
     tray: Option<Tray>,
     /// Órdenes de la bandeja y de otros procesos.
     actions: Receiver<Action>,
@@ -42,13 +47,13 @@ pub struct App {
     unsaved: bool,
 
     state: State,
+    /// Lo último escrito en `state.toml`.
+    saved_state: State,
     last_position: Option<[i32; 2]>,
+    dragging: bool,
     settings: Option<Settings>,
     /// Dónde se abrió la ventana de ajustes, en puntos.
     settings_position: Option<egui::Pos2>,
-    /// Esquina pedida y fotogramas que quedan aplicándola: al pasar a un
-    /// monitor con otra escala, el tamaño cambia después de mover la ventana.
-    placement: Option<(Area, Corner, u8)>,
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -68,6 +73,7 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         instance: Instance,
         paths: Paths,
+        state: State,
         config: Config,
         config_error: Option<String>,
         open_settings: bool,
@@ -79,7 +85,6 @@ impl App {
             return Err("se esperaba una ventana de Windows".into());
         };
         let window = Window(handle.hwnd.get() as _);
-        let state = State::load(&paths.state);
         window.move_to(match state.position {
             Some([x, y]) => [x.round() as i32, y.round() as i32],
             None => DEFAULT_POSITION,
@@ -94,7 +99,9 @@ impl App {
             });
             signal_ctx.request_repaint();
         })?;
-        let (tray, warning) = match Tray::new(ctx, tx) {
+        let menu = AppMenu::new(ctx, tx.clone())?;
+        menu.update(true, state.compact);
+        let (tray, warning) = match Tray::new(ctx, &menu, tx) {
             Ok(tray) => (Some(tray), None),
             Err(e) => (None, Some(format!("Sin icono en la bandeja: {e}"))),
         };
@@ -106,6 +113,8 @@ impl App {
             metrics,
             collector,
             window,
+            menu,
+            menu_requested: false,
             tray,
             actions,
             visible: true,
@@ -122,10 +131,11 @@ impl App {
             warning,
             unsaved: false,
             state,
+            saved_state: state,
             last_position: None,
+            dragging: false,
             settings: open_settings.then(Settings::new),
             settings_position: None,
-            placement: None,
         };
         app.apply_click_through(ctx);
         Ok(app)
@@ -187,11 +197,18 @@ impl App {
 
     fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.visible = visible;
+        self.menu.update(visible, self.state.compact);
         if !visible {
             // Con el widget oculto no se dibuja nada, tampoco los ajustes.
             self.close_settings();
         }
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(visible));
+    }
+
+    fn toggle_compact(&mut self, ctx: &egui::Context) {
+        self.state.compact = !self.state.compact;
+        self.menu.update(self.visible, self.state.compact);
+        ctx.request_repaint();
     }
 
     fn open_settings(&mut self, ctx: &egui::Context) {
@@ -213,29 +230,75 @@ impl App {
         }
     }
 
-    /// Guarda la posición cuando la ventana ha dejado de moverse y la rescata
+    /// Pega el widget a los bordes cercanos cuando el usuario lo suelta.
+    fn finish_drag(&mut self, ctx: &egui::Context) {
+        if !self.dragging {
+            return;
+        }
+        if mouse_button_down() {
+            // El arrastre lo lleva Windows y no avisa al terminar.
+            ctx.request_repaint_after(Duration::from_millis(30));
+            return;
+        }
+        self.dragging = false;
+        if let (Some(area), Some(work)) = (self.window.area(), self.window.work_area()) {
+            let distance = (SNAP_DISTANCE * ctx.pixels_per_point()) as i32;
+            self.state.dock = Dock::near(work, area, distance);
+        }
+    }
+
+    /// Da a la ventana el tamaño del contenido (en puntos) y la mantiene en
+    /// su borde, también si cambian la resolución o la barra de tareas.
+    fn arrange(&mut self, ctx: &egui::Context, content: Option<egui::Vec2>) {
+        if self.dragging {
+            return;
+        }
+        let (Some(area), Some(work)) = (self.window.area(), self.window.work_area()) else {
+            return;
+        };
+        let current = [area.left, area.top];
+        let old = [area.right - area.left, area.bottom - area.top];
+        let mut size = old;
+        if let Some(content) = content {
+            self.state.height = Some(content.y);
+            let scale = ctx.pixels_per_point();
+            let wanted = [content.x, content.y].map(|v| (v * scale).round() as i32);
+            // Un píxel de diferencia es solo redondeo.
+            if (0..2).any(|i| (wanted[i] - old[i]).abs() > 1) {
+                size = wanted;
+            }
+        }
+        let mut position = self.state.dock.position(work, size, current);
+        // Suelto cerca del borde: que al expandirse no se salga de la pantalla.
+        let limits = [(work.left, work.right), (work.top, work.bottom)];
+        for (i, (start, end)) in limits.into_iter().enumerate() {
+            if size[i] > old[i] {
+                position[i] = position[i].min(end - size[i]).max(start);
+            }
+        }
+        if position != current || size != old {
+            self.window.set_area(position, size);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Guarda el estado cuando la ventana ha dejado de moverse y la rescata
     /// si se quedó sin monitor.
     fn track_position(&mut self) {
-        if let Some((work, corner, frames)) = self.placement {
-            if let Some(area) = self.window.area() {
-                self.window.move_to(corner_position(work, area, corner));
-            }
-            self.placement = (frames > 1).then_some((work, corner, frames - 1));
-        }
         let Some(area) = self.window.area() else {
             return;
         };
         let position = [area.left, area.top];
-        if self.last_position.replace(position) != Some(position) {
+        if self.last_position.replace(position) != Some(position) || self.dragging {
             return;
         }
         if !self.window.is_on_a_monitor() {
             self.window.move_to(DEFAULT_POSITION);
             return;
         }
-        let current = Some(position.map(|v| v as f32));
-        if self.state.position != current {
-            self.state.position = current;
+        self.state.position = Some(position.map(|v| v as f32));
+        if self.state != self.saved_state {
+            self.saved_state = self.state;
             if let Err(e) = self.state.save(&self.paths.state) {
                 self.warning = Some(format!("No se pudo guardar la posición: {e}"));
             }
@@ -248,20 +311,6 @@ impl App {
             .spawn()
         {
             self.warning = Some(format!("No se pudo abrir el editor: {e}"));
-        }
-    }
-
-    fn menu(&mut self, ui: &mut Ui) {
-        if ui.button("Configuración").clicked() {
-            self.open_settings(ui.ctx());
-            ui.close();
-        }
-        if self.tray.is_some() && ui.button("Ocultar").clicked() {
-            self.set_visible(ui.ctx(), false);
-            ui.close();
-        }
-        if ui.button("Salir").clicked() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
     }
 
@@ -315,8 +364,10 @@ impl App {
         }
         self.settings = Some(settings);
         match request {
-            Some(Request::Place(work, corner)) => {
-                self.placement = Some((work, corner, 3));
+            Some(Request::Place(work, dock)) => {
+                // Primero al monitor elegido; `arrange` la lleva a su esquina.
+                self.window.move_to([work.left, work.top]);
+                self.state.dock = dock;
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
             Some(Request::OpenFile) => self.open_file(),
@@ -341,7 +392,7 @@ fn settings_position(widget: Window, scale: f32) -> egui::Pos2 {
     let size = [0, 1].map(|i| ((settings::SIZE[i] + FRAME[i]) * scale) as i32);
     let position = widget
         .area()
-        .and_then(|area| Some(beside(work_area_of(area)?, area, size)))
+        .and_then(|area| Some(beside(widget.work_area()?, area, size)))
         .unwrap_or(DEFAULT_POSITION);
     egui::pos2(position[0] as f32 / scale, position[1] as f32 / scale)
 }
@@ -358,10 +409,15 @@ impl eframe::App for App {
     /// Se ejecuta también con el widget oculto.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.reload_if_edited(ctx);
+        // Aquí y no en `ui`, para que el último fotograma ya esté en pantalla.
+        if std::mem::take(&mut self.menu_requested) {
+            self.menu.popup(self.window);
+        }
         while let Ok(action) = self.actions.try_recv() {
             match action {
                 Action::Show => self.set_visible(ctx, true),
                 Action::Toggle => self.set_visible(ctx, !self.visible),
+                Action::Compact => self.toggle_compact(ctx),
                 Action::Settings => self.open_settings(ctx),
                 Action::Quit => {
                     ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
@@ -371,31 +427,45 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.finish_drag(&ctx);
         self.track_position();
         let metrics = self.metrics.lock().clone();
 
-        // Todo el fondo arrastra la ventana; el clic derecho abre el menú.
+        // Todo el fondo arrastra la ventana, el doble clic la compacta y el
+        // clic derecho abre el menú.
         let area = ui.max_rect();
-        widget::background(ui, area, self.config.opacity);
+        let dock = if self.dragging {
+            Dock::default()
+        } else {
+            self.state.dock
+        };
+        widget::background(ui, area, self.config.opacity, dock);
         let id = ui.scope_id().with("background");
         let background = ui.interact(area, id, Sense::click_and_drag());
         if background.drag_started_by(PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            self.dragging = true;
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            ctx.request_repaint();
         }
-        background.context_menu(|ui| self.menu(ui));
+        if background.double_clicked() {
+            self.toggle_compact(&ctx);
+        }
+        if background.secondary_clicked() {
+            self.menu_requested = true;
+            ctx.request_repaint();
+        }
 
         let warnings: Vec<&str> = [&self.config_error, &self.warning]
             .into_iter()
             .filter_map(|w| w.as_deref())
             .collect();
-        let height = widget::show(ui, &self.config, &metrics, &warnings);
+        let compact = self.state.compact;
+        let height = widget::show(ui, &self.config, &metrics, &warnings, compact);
         // Hasta la primera lectura no se sabe el alto definitivo.
-        if metrics.ready && (height - area.height()).abs() > 1.0 {
-            let size = vec2(widget::WIDTH, height);
-            ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(size));
-        }
+        let size = metrics.ready.then(|| vec2(widget::width(compact), height));
+        self.arrange(&ctx, size);
 
-        let ctx = ui.ctx().clone();
         self.settings_window(&ctx);
     }
 }

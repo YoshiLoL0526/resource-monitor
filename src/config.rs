@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::win::Dock;
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
@@ -266,6 +267,10 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
 #[serde(default)]
 pub struct State {
     pub position: Option<[f32; 2]>,
+    /// Alto en puntos, para abrir la ventana ya con su tamaño.
+    pub height: Option<f32>,
+    pub compact: bool,
+    pub dock: Dock,
 }
 
 impl State {
@@ -303,6 +308,7 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win::Horizontal;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rm-{name}-{}", std::process::id()));
@@ -382,9 +388,18 @@ mod tests {
         assert_eq!(State::load(&path), State::default());
         let state = State {
             position: Some([-120.0, 33.5]),
+            height: Some(110.0),
+            compact: true,
+            dock: Dock {
+                horizontal: Some(Horizontal::Right),
+                vertical: None,
+            },
         };
         state.save(&path).unwrap();
         assert_eq!(State::load(&path), state);
+        // Archivo de una versión anterior, solo con la posición.
+        fs::write(&path, "position = [1.0, 2.0]").unwrap();
+        assert_eq!(State::load(&path).position, Some([1.0, 2.0]));
         fs::remove_dir_all(dir).unwrap();
     }
 }

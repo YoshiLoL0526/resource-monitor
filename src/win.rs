@@ -8,17 +8,19 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, RECT, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO,
-    MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW,
     SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsIconic, MONITORINFOF_PRIMARY, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SetWindowPos,
@@ -52,17 +54,30 @@ pub struct Monitor {
     pub primary: bool,
 }
 
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` tiene el tamaño declarado en cbSize; un monitor inválido da error.
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+}
+
+/// Verdadero mientras se mantenga pulsado un botón del ratón, aunque el
+/// arrastre lo lleve Windows y la ventana no reciba los eventos.
+pub fn mouse_button_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON]
+        // SAFETY: solo consulta el estado de una tecla.
+        .map(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
+        .contains(&true)
+}
+
 /// Monitores conectados; el principal va primero.
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> i32 {
         // SAFETY: `list` es el puntero al Vec que pasa `monitors`, vivo durante la enumeración.
         let list = unsafe { &mut *(list as *mut Vec<Monitor>) };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `info` tiene el tamaño declarado en cbSize.
-        if unsafe { GetMonitorInfoW(m, &mut info) } != 0 {
+        if let Some(info) = monitor_info(m) {
             list.push(Monitor {
                 work: info.rcWork.into(),
                 width: info.rcMonitor.right - info.rcMonitor.left,
@@ -98,6 +113,19 @@ impl Window {
         unsafe { SetWindowPos(self.0, null_mut(), x, y, 0, 0, flags) };
     }
 
+    pub fn set_area(self, [x, y]: [i32; 2], [width, height]: [i32; 2]) {
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        // SAFETY: igual que en `area`.
+        unsafe { SetWindowPos(self.0, null_mut(), x, y, width, height, flags) };
+    }
+
+    /// Zona útil del monitor que más ocupa, o del más cercano.
+    pub fn work_area(self) -> Option<Area> {
+        // SAFETY: igual que en `area`.
+        monitor_info(unsafe { MonitorFromWindow(self.0, MONITOR_DEFAULTTONEAREST) })
+            .map(|info| info.rcWork.into())
+    }
+
     /// Falso si quedó fuera de todos los monitores (p. ej. al desconectar uno).
     pub fn is_on_a_monitor(self) -> bool {
         // SAFETY: igual que en `area`.
@@ -105,31 +133,81 @@ impl Window {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Corner {
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Horizontal {
+    Left,
+    Right,
 }
 
-const MARGIN: i32 = 16;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vertical {
+    Top,
+    Bottom,
+}
 
-/// Posición para dejar una ventana en una esquina de la zona útil.
-pub fn corner_position(work: Area, window: Area, corner: Corner) -> [i32; 2] {
-    let left = work.left + MARGIN;
-    let top = work.top + MARGIN;
-    let right = work.right - MARGIN - (window.right - window.left);
-    let bottom = work.bottom - MARGIN - (window.bottom - window.top);
-    // Si no cabe, manda la esquina superior izquierda: siempre queda visible.
-    let (right, bottom) = (right.max(left), bottom.max(top));
-    match corner {
-        Corner::TopLeft => [left, top],
-        Corner::TopRight => [right, top],
-        Corner::BottomLeft => [left, bottom],
-        Corner::BottomRight => [right, bottom],
+/// Bordes de la pantalla a los que está pegada la ventana. Con los dos ejes
+/// es una esquina; sin ninguno, la ventana está suelta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dock {
+    pub horizontal: Option<Horizontal>,
+    pub vertical: Option<Vertical>,
+}
+
+impl Dock {
+    pub const fn corner(horizontal: Horizontal, vertical: Vertical) -> Self {
+        Self {
+            horizontal: Some(horizontal),
+            vertical: Some(vertical),
+        }
+    }
+
+    /// Bordes que quedan a menos de `distance` de la ventana, o sobrepasados.
+    pub fn near(work: Area, window: Area, distance: i32) -> Self {
+        let horizontal = if window.left <= work.left + distance {
+            Some(Horizontal::Left)
+        } else if window.right >= work.right - distance {
+            Some(Horizontal::Right)
+        } else {
+            None
+        };
+        let vertical = if window.top <= work.top + distance {
+            Some(Vertical::Top)
+        } else if window.bottom >= work.bottom - distance {
+            Some(Vertical::Bottom)
+        } else {
+            None
+        };
+        Self {
+            horizontal,
+            vertical,
+        }
+    }
+
+    /// Dónde va una ventana de `size`; los ejes sueltos conservan `current`.
+    pub fn position(self, work: Area, size: [i32; 2], current: [i32; 2]) -> [i32; 2] {
+        // Si no cabe, manda el borde izquierdo o superior.
+        let right = (work.right - size[0]).max(work.left);
+        let bottom = (work.bottom - size[1]).max(work.top);
+        [
+            match self.horizontal {
+                Some(Horizontal::Left) => work.left,
+                Some(Horizontal::Right) => right,
+                None => current[0],
+            },
+            match self.vertical {
+                Some(Vertical::Top) => work.top,
+                Some(Vertical::Bottom) => bottom,
+                None => current[1],
+            },
+        ]
     }
 }
+
+/// Separación entre el widget y la ventana de ajustes.
+const MARGIN: i32 = 16;
 
 /// Posición para abrir una ventana de `size` junto a `widget` sin taparse:
 /// a su derecha si cabe, y si no, a su izquierda.
@@ -142,18 +220,6 @@ pub fn beside(work: Area, widget: Area, size: [i32; 2]) -> [i32; 2] {
     };
     let lowest = (work.bottom - size[1]).max(work.top);
     [x, widget.top.clamp(work.top, lowest)]
-}
-
-/// Zona útil del monitor donde está la esquina de la ventana (o del principal).
-pub fn work_area_of(window: Area) -> Option<Area> {
-    let list = monitors();
-    let inside = |a: &Area| {
-        (a.left..a.right).contains(&window.left) && (a.top..a.bottom).contains(&window.top)
-    };
-    list.iter()
-        .map(|m| m.work)
-        .find(inside)
-        .or(list.first().map(|m| m.work))
 }
 
 /// Nombre de un objeto de Windows propio de esta configuración, acabado en cero.
@@ -275,24 +341,39 @@ mod tests {
         }
     }
 
+    const BOTTOM_RIGHT: Dock = Dock::corner(Horizontal::Right, Vertical::Bottom);
+
     #[test]
-    fn corners_respect_monitor_origin_and_window_size() {
+    fn docked_window_stays_in_its_corner_when_resized() {
         // Segundo monitor, a la izquierda del principal.
         let work = area(-1920, 0, 0, 1040);
-        let window = area(5, 5, 245, 505);
-        assert_eq!(corner_position(work, window, Corner::TopLeft), [-1904, 16]);
-        assert_eq!(corner_position(work, window, Corner::TopRight), [-256, 16]);
-        assert_eq!(
-            corner_position(work, window, Corner::BottomRight),
-            [-256, 524]
-        );
+        let position = |size| BOTTOM_RIGHT.position(work, size, [7, 7]);
+        assert_eq!(position([240, 548]), [-240, 492]);
+        assert_eq!(position([176, 110]), [-176, 930]);
+        // Más alta que la pantalla: se ve la parte de arriba.
+        assert_eq!(position([240, 2000]), [-240, 0]);
+        assert_eq!(Dock::default().position(work, [1, 1], [7, 9]), [7, 9]);
     }
 
     #[test]
-    fn oversized_window_keeps_its_top_visible() {
-        let work = area(0, 0, 800, 400);
-        let window = area(0, 0, 240, 600);
-        assert_eq!(corner_position(work, window, Corner::BottomLeft), [16, 16]);
+    fn dropping_near_an_edge_docks_the_window() {
+        let work = area(0, 0, 1920, 1040);
+        let near = |l, t| Dock::near(work, area(l, t, l + 240, t + 500), 32);
+        assert_eq!(near(800, 300), Dock::default());
+        assert_eq!(near(1660, 530), BOTTOM_RIGHT);
+        assert_eq!(
+            near(1800, 900),
+            BOTTOM_RIGHT,
+            "también si se pasa del borde"
+        );
+        assert_eq!(
+            near(20, 300),
+            Dock {
+                horizontal: Some(Horizontal::Left),
+                vertical: None
+            }
+        );
+        assert_eq!(near(33, 33), Dock::default());
     }
 
     #[test]

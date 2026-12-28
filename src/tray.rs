@@ -1,18 +1,76 @@
-//! Icono de la bandeja del sistema.
+//! Icono de la bandeja del sistema y menú del programa.
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::win::Window;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Show,
     Toggle,
+    Compact,
     Settings,
     Quit,
+}
+
+/// Menú nativo, común a la bandeja y al clic derecho sobre el widget. Al no
+/// dibujarse dentro de la ventana, no se corta aunque esta sea pequeña.
+pub struct AppMenu {
+    menu: Menu,
+    toggle: MenuItem,
+    compact: MenuItem,
+}
+
+impl AppMenu {
+    /// Debe crearse en el hilo de la ventana.
+    pub fn new(ctx: &egui::Context, tx: Sender<Action>) -> tray_icon::menu::Result<Self> {
+        let menu = Menu::new();
+        let toggle = MenuItem::new("Ocultar", true, None);
+        let compact = MenuItem::new("", true, None);
+        let settings = MenuItem::new("Configuración", true, None);
+        let quit = MenuItem::new("Salir", true, None);
+        menu.append_items(&[&toggle, &compact, &settings, &quit])?;
+
+        let ids = [
+            (toggle.id().clone(), Action::Toggle),
+            (compact.id().clone(), Action::Compact),
+            (settings.id().clone(), Action::Settings),
+            (quit.id().clone(), Action::Quit),
+        ];
+        let ctx = ctx.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            if let Some((_, action)) = ids.iter().find(|(id, _)| *id == event.id) {
+                let _ = tx.send(*action);
+                ctx.request_repaint();
+            }
+        })));
+        Ok(Self {
+            menu,
+            toggle,
+            compact,
+        })
+    }
+
+    pub fn update(&self, visible: bool, compact: bool) {
+        self.toggle
+            .set_text(if visible { "Ocultar" } else { "Mostrar" });
+        self.compact
+            .set_text(if compact { "Expandir" } else { "Modo compacto" });
+    }
+
+    /// Lo abre junto al cursor y espera a que se cierre.
+    pub fn popup(&self, window: Window) {
+        // SAFETY: el handle es el de nuestra ventana, viva mientras corre la app.
+        unsafe {
+            self.menu
+                .show_context_menu_for_hwnd(window.0 as isize, None);
+        }
+    }
 }
 
 /// El icono desaparece al soltar este valor.
@@ -22,34 +80,16 @@ impl Tray {
     /// Debe crearse en el hilo de la ventana.
     pub fn new(
         ctx: &egui::Context,
+        menu: &AppMenu,
         tx: Sender<Action>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let menu = Menu::new();
-        let toggle = MenuItem::new("Mostrar u ocultar", true, None);
-        let settings = MenuItem::new("Configuración", true, None);
-        let quit = MenuItem::new("Salir", true, None);
-        menu.append_items(&[&toggle, &settings, &quit])?;
-
         let icon = TrayIconBuilder::new()
             .with_tooltip("Resource Monitor")
             .with_icon(Icon::from_rgba(icon_pixels(), ICON, ICON)?)
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.menu.clone()))
             .with_menu_on_left_click(false)
             .build()?;
-
-        let ids = [
-            (toggle.id().clone(), Action::Toggle),
-            (settings.id().clone(), Action::Settings),
-            (quit.id().clone(), Action::Quit),
-        ];
-        let (menu_tx, menu_ctx) = (tx.clone(), ctx.clone());
-        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-            if let Some((_, action)) = ids.iter().find(|(id, _)| *id == event.id) {
-                let _ = menu_tx.send(*action);
-                menu_ctx.request_repaint();
-            }
-        })));
-        let click_ctx = ctx.clone();
+        let ctx = ctx.clone();
         TrayIconEvent::set_event_handler(Some(move |event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -58,7 +98,7 @@ impl Tray {
             } = event
             {
                 let _ = tx.send(Action::Toggle);
-                click_ctx.request_repaint();
+                ctx.request_repaint();
             }
         }));
         Ok(Self(icon))
