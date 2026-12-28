@@ -2,6 +2,10 @@
 name = "resource-monitor"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.96"
+description = "Widget de escritorio para Windows que muestra CPU, RAM, GPU, red y disco"
+license = "MIT"
+repository = "https://github.com/YoshiLoL0526/resource-monitor"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
