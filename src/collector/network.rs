@@ -22,6 +22,15 @@ impl NetworkSource {
     }
 }
 
+/// Nombres de los adaptadores conectados, para elegir uno en los ajustes.
+pub fn interfaces() -> Vec<String> {
+    let mut names: Vec<String> = Networks::new_with_refreshed_list()
+        .map(|list| list.keys().map(|n| n.to_string_lossy().into()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 /// Sin interfaz configurada se suman todas salvo las virtuales de Hyper-V/WSL,
 /// cuyo tráfico ya pasa por el adaptador físico y se contaría dos veces.
 fn is_counted(name: &str, configured: &str) -> bool {

@@ -1,18 +1,20 @@
 //! Configuración del usuario (`config.toml`) y estado del widget (`state.toml`),
 //! ambos en `%APPDATA%\resource-monitor`.
 //!
-//! El programa nunca reescribe un `config.toml` existente: así se conservan
-//! los comentarios. Lo que cambia solo (la posición) va en `state.toml`.
+//! Al guardar desde los ajustes solo se modifican las claves que han cambiado,
+//! para conservar los comentarios. Lo que cambia solo (la posición) va en
+//! `state.toml`.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
 pub const TEMPLATE: &str = r#"# Configuración de Resource Monitor.
-# Los cambios se aplican al reiniciar el widget.
+# Los cambios se aplican al guardar el archivo.
 
 # Métricas visibles, de arriba abajo. Quita una para ocultarla.
 # Opciones: "cpu", "ram", "gpu", "network", "disk"
@@ -26,6 +28,9 @@ opacity = 0.85
 
 # "top" = siempre visible, "normal" = como cualquier ventana, "bottom" = al fondo.
 level = "top"
+
+# true = los clics atraviesan el widget. Se desactiva aquí o desde la bandeja.
+click_through = false
 
 [network]
 # Nombre del adaptador, p. ej. "Ethernet". Vacío = todos los físicos.
@@ -46,12 +51,36 @@ pub enum Metric {
     Disk,
 }
 
+impl Metric {
+    pub const ALL: [Self; 5] = [Self::Cpu, Self::Ram, Self::Gpu, Self::Network, Self::Disk];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Ram => "ram",
+            Self::Gpu => "gpu",
+            Self::Network => "network",
+            Self::Disk => "disk",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     Top,
     Normal,
     Bottom,
+}
+
+impl Level {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Normal => "normal",
+            Self::Bottom => "bottom",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -73,6 +102,7 @@ pub struct Config {
     pub interval_ms: u64,
     pub opacity: f32,
     pub level: Level,
+    pub click_through: bool,
     pub network: NetworkConfig,
     pub disk: DiskConfig,
 }
@@ -80,16 +110,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            metrics: vec![
-                Metric::Cpu,
-                Metric::Ram,
-                Metric::Gpu,
-                Metric::Network,
-                Metric::Disk,
-            ],
+            metrics: Metric::ALL.to_vec(),
             interval_ms: 1000,
             opacity: 0.85,
             level: Level::Top,
+            click_through: false,
             network: NetworkConfig::default(),
             disk: DiskConfig::default(),
         }
@@ -113,43 +138,130 @@ impl Config {
         Duration::from_millis(self.interval_ms.clamp(250, 60_000))
     }
 
-    /// Lee la configuración; si no existe, crea la plantilla. Ante un error
-    /// devuelve los valores por defecto y el mensaje que hay que mostrar.
-    pub fn load(path: &Path) -> (Self, Option<String>) {
+    /// Lee la configuración. `None` si el archivo no existe; `Err` con el
+    /// mensaje que hay que mostrar si no se puede usar.
+    pub fn read(path: &Path) -> Result<Option<Self>, String> {
         match fs::read_to_string(path) {
-            Ok(text) => match Self::parse(&text) {
-                Ok(config) => (config, None),
-                Err(e) => {
-                    let line = e
-                        .span()
-                        .map_or(1, |s| text[..s.start].matches('\n').count() + 1);
-                    let message = format!("config.toml, línea {line}: {}", e.message());
-                    (Self::default(), Some(message))
-                }
-            },
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let error = create(path).err();
+            Ok(text) => Self::parse(&text).map(Some).map_err(|e| {
+                let line = e
+                    .span()
+                    .map_or(1, |s| text[..s.start].matches('\n').count() + 1);
+                format!("config.toml, línea {line}: {}", e.message())
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("No se pudo leer config.toml: {e}")),
+        }
+    }
+
+    /// Carga inicial: crea la plantilla si falta y, ante un error, usa los
+    /// valores por defecto.
+    pub fn load(path: &Path) -> (Self, Option<String>) {
+        match Self::read(path) {
+            Ok(Some(config)) => (config, None),
+            Ok(None) => {
+                let error = write(path, TEMPLATE).err();
                 (
                     Self::default(),
                     error.map(|e| format!("No se pudo crear config.toml: {e}")),
                 )
             }
-            Err(e) => (
-                Self::default(),
-                Some(format!("No se pudo leer config.toml: {e}")),
-            ),
+            Err(message) => (Self::default(), Some(message)),
+        }
+    }
+
+    /// Guarda solo las claves que difieren del archivo. Si el archivo no es
+    /// válido falla sin tocarlo.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => TEMPLATE.to_owned(),
+            Err(e) => return Err(e.to_string()),
+        };
+        write(path, &self.edit(&text)?).map_err(|e| e.to_string())
+    }
+
+    fn edit(&self, text: &str) -> Result<String, String> {
+        let old = Self::parse(text).map_err(|e| e.message().to_owned())?;
+        let mut doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+        let root = doc.as_table_mut();
+        if old.metrics != self.metrics {
+            let list: Array = self.metrics.iter().map(|m| m.key()).collect();
+            set(root, "metrics", list);
+        }
+        if old.interval_ms != self.interval_ms {
+            set(root, "interval_ms", self.interval_ms as i64);
+        }
+        if old.opacity != self.opacity {
+            // Dos decimales: evita escribir 0.8500000238418579.
+            set(
+                root,
+                "opacity",
+                (f64::from(self.opacity) * 100.0).round() / 100.0,
+            );
+        }
+        if old.level != self.level {
+            set(root, "level", self.level.key());
+        }
+        if old.click_through != self.click_through {
+            set(root, "click_through", self.click_through);
+        }
+        if old.network != self.network {
+            let table = section(root, "network")?;
+            set(table, "interface", self.network.interface.as_str());
+        }
+        if old.disk != self.disk {
+            let list: Array = self.disk.drives.iter().map(String::as_str).collect();
+            set(section(root, "disk")?, "drives", list);
+        }
+        Ok(doc.to_string())
+    }
+
+    /// Vuelve a la plantilla y deja el archivo anterior en `config.toml.bak`.
+    pub fn reset(path: &Path) -> std::io::Result<()> {
+        if path.exists() {
+            fs::copy(path, path.with_extension("toml.bak"))?;
+        }
+        write(path, TEMPLATE)
+    }
+}
+
+fn section<'a>(
+    root: &'a mut toml_edit::Table,
+    name: &str,
+) -> Result<&'a mut dyn TableLike, String> {
+    root.entry(name)
+        .or_insert(toml_edit::table())
+        .as_table_like_mut()
+        .ok_or_else(|| format!("`{name}` no es una sección"))
+}
+
+/// Cambia un valor conservando el comentario que tenga al lado.
+fn set(table: &mut dyn TableLike, key: &str, value: impl Into<Value>) {
+    let mut value = value.into();
+    match table.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
+        }
+        None => {
+            table.insert(key, Item::Value(value));
         }
     }
 }
 
-fn create(path: &Path) -> std::io::Result<()> {
+/// Escribe en un archivo temporal y lo renombra: un corte a medias no deja
+/// el archivo incompleto.
+fn write(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::File::create_new(path)?.write_all(TEMPLATE.as_bytes())
+    let temp = path.with_extension("toml.tmp");
+    fs::write(&temp, text)?;
+    fs::rename(&temp, path)
 }
 
 /// Estado que el propio widget guarda entre ejecuciones.
+/// La posición está en píxeles físicos.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -165,11 +277,8 @@ impl State {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
         let text = toml::to_string(self).map_err(std::io::Error::other)?;
-        fs::write(path, text)
+        write(path, &text)
     }
 }
 
@@ -228,6 +337,41 @@ mod tests {
         assert_eq!(config, Config::default());
         assert!(error.unwrap().contains("línea 2"));
         assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_changes_only_modified_keys() {
+        let text = "# mío\ninterval_ms = 500 # rápido\n\n[disk]\ndrives = ['c'] # solo C\n";
+        let mut c = Config::parse(text).unwrap();
+        assert_eq!(c.edit(text).unwrap(), text);
+
+        c.interval_ms = 2000;
+        c.opacity = 0.7;
+        c.metrics = vec![Metric::Gpu];
+        c.click_through = true;
+        c.level = Level::Bottom;
+        c.network.interface = "Wi-Fi".into();
+        let saved = c.edit(text).unwrap();
+        assert!(saved.contains("# mío\ninterval_ms = 2000 # rápido"));
+        assert!(saved.contains("drives = ['c'] # solo C"));
+        assert!(saved.contains("opacity = 0.7\n"));
+        assert_eq!(Config::parse(&saved).unwrap(), c);
+    }
+
+    #[test]
+    fn broken_file_is_not_overwritten_but_can_be_reset() {
+        let dir = temp_dir("reset");
+        let path = dir.join("config.toml");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "esto no es toml").unwrap();
+        assert!(Config::default().save(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "esto no es toml");
+
+        Config::reset(&path).unwrap();
+        assert_eq!(Config::read(&path), Ok(Some(Config::default())));
+        let backup = fs::read_to_string(dir.join("config.toml.bak")).unwrap();
+        assert_eq!(backup, "esto no es toml");
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,10 +1,11 @@
 //! Hilo que lee las métricas del sistema y las publica para la interfaz.
 
-mod disk;
+pub mod disk;
 mod gpu;
-mod network;
+pub mod network;
 mod system;
 
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,11 +54,46 @@ fn sources(config: &Config) -> Vec<Box<dyn Source>> {
     list
 }
 
+/// Verdadero si el cambio obliga a recrear las fuentes. Reordenar las métricas
+/// o cambiar el intervalo no lo necesita.
+fn needs_rebuild(old: &Config, new: &Config) -> bool {
+    old.network != new.network
+        || old.disk != new.disk
+        || Metric::ALL
+            .iter()
+            .any(|m| old.metrics.contains(m) != new.metrics.contains(m))
+}
+
+/// Olvida las métricas ocultas, para no mostrar datos viejos al recuperarlas.
+fn drop_hidden(metrics: &mut Metrics, config: &Config) {
+    let hidden = |m| !config.metrics.contains(&m);
+    if hidden(Metric::Cpu) {
+        metrics.cpu = None;
+    }
+    if hidden(Metric::Ram) {
+        metrics.ram = None;
+    }
+    if hidden(Metric::Gpu) {
+        metrics.gpu = None;
+    }
+    if hidden(Metric::Network) {
+        metrics.network = None;
+    }
+    if hidden(Metric::Disk) {
+        metrics.disk = None;
+    }
+}
+
 /// Arranca el recolector. `on_update` se llama tras publicar cada muestra.
-pub fn spawn(config: &Config, on_update: impl Fn() + Send + 'static) -> std::io::Result<Shared> {
+/// Por el canal se le envían los cambios de configuración; al cerrarlo, termina.
+pub fn spawn(
+    config: &Config,
+    on_update: impl Fn() + Send + 'static,
+) -> std::io::Result<(Shared, Sender<Config>)> {
     let shared = Shared::default();
     let output = shared.clone();
-    let config = config.clone();
+    let mut config = config.clone();
+    let (tx, changes) = channel::<Config>();
 
     std::thread::Builder::new()
         .name("collector".into())
@@ -66,19 +102,35 @@ pub fn spawn(config: &Config, on_update: impl Fn() + Send + 'static) -> std::io:
             let mut metrics = Metrics::default();
             let mut last = Instant::now();
             loop {
-                std::thread::sleep(config.interval());
+                let wait = config.interval().saturating_sub(last.elapsed());
+                match changes.recv_timeout(wait) {
+                    Ok(new) => {
+                        // Al arrastrar un control llegan muchos: basta el último.
+                        let new = changes.try_iter().last().unwrap_or(new);
+                        if needs_rebuild(&config, &new) {
+                            sources = self::sources(&new);
+                            last = Instant::now();
+                        }
+                        config = new;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
                 let now = Instant::now();
                 let elapsed = now - last;
                 last = now;
+                drop_hidden(&mut metrics, &config);
                 for source in &mut sources {
                     source.sample(elapsed, &mut metrics);
                 }
+                metrics.ready = true;
                 *output.lock() = metrics.clone();
                 on_update();
             }
         })?;
 
-    Ok(shared)
+    Ok((shared, tx))
 }
 
 /// Bytes por segundo.
@@ -108,7 +160,7 @@ mod tests {
             interval_ms: 250,
             ..Config::default()
         };
-        let shared = spawn(&config, move || {
+        let (shared, changes) = spawn(&config, move || {
             let _ = tx.send(());
         })
         .unwrap();
@@ -129,5 +181,20 @@ mod tests {
         if let Some(gpu) = m.gpu {
             assert!(gpu.vram_used <= gpu.vram_total);
         }
+
+        // Un cambio en caliente quita lo oculto y conserva el historial.
+        let samples = cpu.history.len();
+        changes
+            .send(Config {
+                metrics: vec![Metric::Cpu],
+                ..config
+            })
+            .unwrap();
+        for _ in 0..3 {
+            rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+        let m = shared.lock().clone();
+        assert!(m.disk.is_none() && m.network.is_none());
+        assert!(m.cpu.unwrap().history.len() > samples);
     }
 }

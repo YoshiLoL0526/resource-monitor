@@ -1,20 +1,16 @@
-//! Interfaz del widget: panel vertical translúcido con las métricas elegidas.
+//! Dibujo del widget: panel vertical translúcido con las métricas elegidas.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Mesh, PointerButton, Pos2, Rect, RichText, Sense,
-    Shape, Stroke, Ui, ViewportCommand, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke,
+    Ui, pos2, vec2,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
 
-use crate::collector::Shared;
-use crate::config::{Config, Metric, Paths, State};
+use crate::config::{Config, Metric};
 use crate::metrics::{Cpu, Disk, Gpu, HISTORY_LEN, History, Metrics, Network, Ram, percent};
 
 pub const WIDTH: f32 = 240.0;
-/// Alto provisional: tras el primer fotograma se ajusta al contenido.
+/// Alto provisional: se ajusta al contenido con la primera lectura.
 pub const INITIAL_HEIGHT: f32 = 520.0;
-pub const DEFAULT_POSITION: [f32; 2] = [40.0, 40.0];
 
 const TRACK: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 const TEXT: Color32 = Color32::from_rgb(235, 238, 245);
@@ -29,144 +25,38 @@ const OUT_COLOR: Color32 = Color32::from_rgb(255, 165, 95);
 /// Escala mínima de las gráficas de velocidad, para que el ruido no las llene.
 const MIN_RATE_SCALE: f32 = 100.0 * 1024.0;
 
-pub struct Widget {
-    metrics: Shared,
-    config: Config,
-    paths: Paths,
-    warning: Option<String>,
-    state: State,
-    last_position: Option<Pos2>,
-    checked_monitor: bool,
-}
-
-impl Widget {
-    pub fn new(
-        metrics: Shared,
-        config: Config,
-        paths: Paths,
-        state: State,
-        warning: Option<String>,
-    ) -> Self {
-        Self {
-            metrics,
-            config,
-            paths,
-            warning,
-            state,
-            last_position: None,
-            checked_monitor: false,
+/// Dibuja el panel completo y devuelve el alto que necesita.
+pub fn show(ui: &mut Ui, config: &Config, metrics: &Metrics, warnings: &[&str]) -> f32 {
+    let content = egui::Frame::new().inner_margin(14).show(ui, |ui| {
+        // Un texto seleccionable robaría el arrastre de la ventana.
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for warning in warnings {
+            ui.label(RichText::new(*warning).size(12.0).color(WARNING));
         }
-    }
-
-    /// Guarda la posición cuando la ventana ha dejado de moverse.
-    fn remember_position(&mut self, ctx: &egui::Context) {
-        let position = ctx.input(|i| {
-            let v = i.viewport();
-            if v.minimized == Some(true) {
-                None
+        let mut first = true;
+        for metric in &config.metrics {
+            section(ui, *metric, metrics, &mut first);
+        }
+        if first {
+            let text = if metrics.ready {
+                "Sin métricas que mostrar"
             } else {
-                v.outer_rect.map(|r| r.min)
-            }
-        });
-        let Some(position) = position else { return };
-        let settled = self.last_position == Some(position);
-        self.last_position = Some(position);
-        let current = Some([position.x, position.y]);
-        if settled && self.state.position != current {
-            self.state.position = current;
-            if let Err(e) = self.state.save(&self.paths.state) {
-                self.warning = Some(format!("No se pudo guardar la posición: {e}"));
-            }
+                "Leyendo datos…"
+            };
+            ui.label(RichText::new(text).size(12.0).color(TEXT_DIM));
         }
-    }
-
-    fn menu(&mut self, ui: &mut Ui) {
-        if ui.button("Abrir configuración").clicked() {
-            if let Err(e) = std::process::Command::new("notepad.exe")
-                .arg(&self.paths.config)
-                .spawn()
-            {
-                self.warning = Some(format!("No se pudo abrir el editor: {e}"));
-            }
-            ui.close();
-        }
-        if ui.button("Cerrar").clicked() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-        }
-    }
+    });
+    content.response.rect.height().ceil()
 }
 
-/// Falso si la ventana quedó fuera de todos los monitores (p. ej. al
-/// desconectar uno).
-fn is_on_a_monitor(frame: &eframe::Frame) -> bool {
-    match frame.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => {
-            // SAFETY: el handle pertenece a nuestra ventana, viva durante este fotograma.
-            let monitor =
-                unsafe { MonitorFromWindow(h.hwnd.get() as *mut _, MONITOR_DEFAULTTONULL) };
-            !monitor.is_null()
-        }
-        _ => true,
-    }
-}
-
-impl eframe::App for Widget {
-    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
-    }
-
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        if !self.checked_monitor {
-            self.checked_monitor = true;
-            if !is_on_a_monitor(frame) {
-                ui.ctx()
-                    .send_viewport_cmd(ViewportCommand::OuterPosition(DEFAULT_POSITION.into()));
-            }
-        }
-        self.remember_position(ui.ctx());
-        let metrics = self.metrics.lock().clone();
-
-        // Todo el fondo arrastra la ventana; el clic derecho abre el menú.
-        let area = ui.max_rect();
-        let alpha = (self.config.opacity * 255.0) as u8;
-        ui.painter().rect_filled(
-            area,
-            CornerRadius::same(12),
-            Color32::from_rgba_unmultiplied(14, 16, 21, alpha),
-        );
-        let background = ui.interact(
-            area,
-            ui.scope_id().with("background"),
-            Sense::click_and_drag(),
-        );
-        if background.drag_started_by(PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-        background.context_menu(|ui| self.menu(ui));
-
-        let content = egui::Frame::new().inner_margin(14).show(ui, |ui| {
-            // Un texto seleccionable robaría el arrastre de la ventana.
-            ui.style_mut().interaction.selectable_labels = false;
-            ui.spacing_mut().item_spacing.y = 6.0;
-            if let Some(warning) = &self.warning {
-                ui.label(RichText::new(warning).size(12.0).color(WARNING));
-            }
-            let mut first = true;
-            for metric in &self.config.metrics {
-                section(ui, *metric, &metrics, &mut first);
-            }
-            if first {
-                ui.label(RichText::new("Leyendo datos…").size(12.0).color(TEXT_DIM));
-            }
-        });
-
-        // La ventana mide lo que ocupe el contenido.
-        let height = content.response.rect.height().ceil();
-        if (height - area.height()).abs() > 1.0 {
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, height)));
-        }
-    }
+pub fn background(ui: &Ui, area: Rect, opacity: f32) {
+    let alpha = (opacity * 255.0) as u8;
+    ui.painter().rect_filled(
+        area,
+        CornerRadius::same(12),
+        Color32::from_rgba_unmultiplied(14, 16, 21, alpha),
+    );
 }
 
 /// Dibuja una métrica, o nada si su fuente no está disponible.

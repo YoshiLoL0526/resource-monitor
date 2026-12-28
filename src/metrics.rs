@@ -33,6 +33,8 @@ impl History {
 /// Todas las métricas. `None` significa que la fuente no está disponible.
 #[derive(Clone, Default)]
 pub struct Metrics {
+    /// Falso hasta la primera lectura.
+    pub ready: bool,
     pub cpu: Option<Cpu>,
     pub ram: Option<Ram>,
     pub gpu: Option<Gpu>,

@@ -25,8 +25,22 @@ fn refresh_kind() -> DiskRefreshKind {
     DiskRefreshKind::nothing().with_storage().with_io_usage()
 }
 
+/// Unidades conectadas, para elegirlas en los ajustes.
+pub fn drives() -> Vec<String> {
+    let mut names: Vec<String> =
+        Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing())
+            .map(|list| {
+                list.iter()
+                    .map(|d| normalize(&d.mount_point().to_string_lossy()))
+                    .collect()
+            })
+            .unwrap_or_default();
+    names.sort();
+    names
+}
+
 /// `C:\`, `c:` y `c` equivalen a `C:`.
-fn normalize(name: &str) -> String {
+pub fn normalize(name: &str) -> String {
     let name = name.trim_end_matches(['\\', '/']).to_uppercase();
     if name.len() == 1 { name + ":" } else { name }
 }
